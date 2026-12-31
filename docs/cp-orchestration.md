@@ -24,7 +24,9 @@
 | `prepare_hm` | `(k, w, u, g=None, *, gk=None, cu_seqlens, chunk_size=64)` | 调 `pre_process_fwd`，返回 `hm [Nseq, HV, K, V+K]` FP32（`h̃ = hm[..., :V]`、`M = hm[..., V:]`，`M` 初值为单位阵） |
 | `merge_states` | `(ag_hm, num_ranks, rank, *, forward=True, state_v_first=False, out=None)` | 调 `merge_fwd_bwd_kernel`，返回写入后的 `h [HV, K, V]`；`rank` 必须 `< S`（`S` 为 `ag_hm` 行数） |
 | `correct_intra` | `(hm, *, initial_state=None, seq_map_r2c=None)` | 由各分区摘要折算 per-partition 入口状态 `[P, HV, K, V]` FP32；`seq_map_r2c` 给定时按原始序列分段折算（`initial_state` 为 per-序列 `[R, HV, K, V]`） |
-| `aggregate_hm` | `(hm_rows [P, HV, K, V+K]) -> (h_card, M_card)` | 把同一条序列的各分区摘要复合成卡级 `(h_card [HV,K,V], M_card [HV,K,K])`，见 §15.2 |
+| `aggregate_hm` | `(hm_rows [P, HV, K, V+K], *, reverse=False) -> (h_card, M_card)` | 把同一条序列的各分区摘要复合成卡级 `(h_card [HV,K,V], M_card [HV,K,K])`；`reverse=True` 用于反向 `(E, P)` 摘要，见 §15.2 / §16.1 |
+| `prepare_dhm` | `(q, k, w, d_o, dv, g, intra, *, gk=None, scale=1.0, chunk_size=64)` | 对每个卡内分区各调一次 `pre_process_bwd`，堆出 `dhm [P, HV, K, V+K]` FP32 |
+| `correct_terminal` | `(dhm, *, raw_dht=None, seq_map_r2c=None)` | 由各分区反向摘要逆序折算 per-partition 末状态梯度 `[P, HV, K, V]` FP32 |
 | `canonical_chunk_indices` | `(cu_seqlens, chunk_size=64)` | 生成 canonical sequence-major chunk 索引 `[seq_id, local_chunk_id]` |
 | `chunk_end_decay` | `(g, bos, eos, chunk_size=64)` | 分区内每个 chunk 末 token 的 chunk-local 累积对数衰减 `[HV, n_chunks]` |
 | `warmup_chunks` | `(g, cu_seqlens, *, chunk_size=64, threshold=-10.0, max_chunks=None)` | 每个分区需保留的 warmup chunk 数（取各 head 最大值，保守） |
@@ -39,6 +41,7 @@
 | `cp_preprocess_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, decay_threshold=None, max_warmup_chunks=None, warmup_chunks=None) -> (initial_states, cache, used_cp)` | 一次产出 per-partition 入口状态；`cache["hm"]` 供反向复用，`cache["warmup_chunks"]` 记录实际保留的 chunk 数 |
 | `cp_preprocess_inter_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, comm=None, async_op=False)` | 纯跨卡三阶段；`is_intra=True` 时转交 `cp_preprocess_dual_fwd` |
 | `cp_preprocess_dual_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, comm=None, async_op=False)` | Dual CP 分层校正（Stage A–E），见 §15 |
+| `cp_preprocess_bwd` | `(cp_context, q, k, w, d_o, dv, g=None, *, gk=None, scale=1.0, dht=None, comm=None, async_op=False)` | 反向 CP 分层校正（Stage A–E），产出 per-partition `dht`，见 §16 |
 
 ### 2.3 `CPContext` 字段
 
@@ -259,7 +262,11 @@ NV 的系数不可复用。** 当前未标定（无 `coefs/ascend950.csv`），�
   `cp_preprocess_fwd` 的截断模式目前都要求 Ascend950。
 - Dual CP 的卡级 `(h, M)` 聚合目前是**组合实现**（`merge` + 链式 matmul，见 §15.2），
   不是融合算子；融合算子 `aggregate_hm` 列为后续优化项。
-- 反向 CP 链路（`pre_process_bwd` + `merge(forward=false)`）尚未接入编排层（M6）。
+- 反向 CP 链（§16）用**融合反向算子** `chunk_gated_delta_rule_bwd` 吃 per-partition
+  `initial_state` / `dht`；因此 wheel 必须包含 `chunk_gated_delta_rule_bwd` 与
+  `chunk_gdn_bwd_intra`（`pre_process_bwd` 已随 CP 三算子在包内）。分解链
+  （`bwd_dhu` → `bwd_dqkwg` → `bwd_finalize`）可省掉一次 `dv_local` 重算，列为后续优化项。
+- `chunk_gdn_bwd_intra` 只吃**连续 BNSD**，切片后的 view 必须先 `contiguous()`。
 - Dual CP 不做 decay-aware 截断：卡级 `(h, M)` 会跨卡传播，截断误差沿卡链累积。
 
 ## 14. 实测（Ascend950 / a5 档 wheel）
@@ -388,3 +395,52 @@ M ← M_p @ M            for p = 0 .. P-1
    Dual CP 路径要 0.66–0.90 ms（CP 预处理约 0.33–0.43 ms 全是额外开销）。CP 的价值域仍然是
    「大 T + 多卡」，是否开启交给 Auto CP 决策器（§9）。
 4. **真实多卡通信仍未验收**（只有 1 张空闲卡），跨卡部分依旧是注入 `comm` 的单进程模拟。
+
+## 16. 反向 CP（M6）
+
+### 16.1 分层校正（Stage A–F）
+
+`cp_preprocess_bwd` 产出**各卡内分区的末状态梯度** `dht [P, HV, K, V]`（FP32），主反向计算
+吃 per-partition `initial_state`（前向缓存）与 per-partition `dht`：
+
+| Stage | 内容 | 落点 |
+| --- | --- | --- |
+| A | 本卡各分区各调一次 `pre_process_bwd`，得到 `(E_p, P_p)`；该算子无 `Nseq` 维，因此是 P 次调用 | `prepare_dhm` |
+| B | 把**首个本地序列**的各分区反向摘要聚合成卡级 `(E_card, P_card)` | `aggregate_hm(reverse=True)` |
+| C | all-gather 各卡的卡级 `(E, P)`（单行 `[HV, K, V+K]`） | `gather_hm` |
+| D | 按 `post_num_ranks` 拓扑**逆序**折算本卡末个本地序列的末状态梯度；调用方的 `dht` 吸收进窗口末卡那一行 | `merge_states(forward=False)` |
+| E | 卡内校正：按 `seq_map_r2c` 逐序列逆序折算 per-partition 末状态梯度 | `correct_terminal` |
+| F | 融合反向 `chunk_gated_delta_rule_bwd` 吃 per-partition `initial_state` + `dht` | 调用方 |
+
+反向链式为 `dH_start(p) = P_p @ dH_end(p) + E_p`、`dH_end(p) = dH_start(p+1)`，与
+`merge(forward=False)` 的折叠口径一致（`rank=0, N=e-1-p` 折叠第 `p+1..e-1` 行）。
+
+**反向不复用前向 `M`**：`merge` 的 GEMM 不转置 `M`，而 `pre_process_bwd` 自产的 `P_r` 已经是
+`dH_start = P_r @ dH_end + E_r` 口径，因此整条反向链不需要 `Mᵀ`——这正是计划里「规避 `Mᵀ`」
+的落点。
+
+与正向对称，只有**首个本地序列**需要卡级聚合：contiguous partition 下，能从前面卡片延续
+过来的只可能是本卡第一条本地序列，它的卡级反向摘要会被后面的卡 all-gather 走。
+
+### 16.2 实测（单卡 Ascend950PR，单进程多 rank 模拟）
+
+`examples/cp_bwd_verify.py`：对照「不分卡、不切段」的融合反向与「Dual CP 逐分区 `dht` 校正 +
+融合反向」，12 组配置（world 2/4 × P 1/2/4 × `initial_state`/`dht` 有无）全部通过：
+
+| 梯度 | max_abs | rel |
+| --- | --- | --- |
+| `dq` | 4.88e-04 ~ 6.10e-04 | 4.26e-03 ~ 5.32e-03 |
+| `dk` | 9.77e-04 | 8.56e-04 ~ 6.21e-03 |
+| `dv` | 6.10e-05 | 1.07e-03 ~ 4.98e-03 |
+| `d_beta` | 3.05e-04 ~ 4.65e-04 | 8.67e-04 ~ 3.26e-03 |
+| `d_g` | 6.14e-04 ~ 9.62e-04 | 9.24e-04 ~ 4.56e-03 |
+| `dh0` | 0 ~ 3.05e-05 | 0 ~ 2.60e-03 |
+
+要点：
+
+1. **误差与正向同量级**（BF16 链式舍入）：CP 路径把 per-partition 入口状态与 `dht` 在 FP32
+   下折算后转 BF16 喂融合反向，这一步的舍入是主要误差来源；`world=2, P=1, state+dht` 的
+   `dh0` 逐元素为 0。
+2. **wheel 依赖**：反向链需要 `chunk_gated_delta_rule_bwd` 与 `chunk_gdn_bwd_intra` 两个算子
+   工程进包（`--ops=...` 需显式列出）。
+3. **未覆盖**：真实多卡通信；分解反向链（省一次 `dv_local` 重算）；训练 step 端到端。

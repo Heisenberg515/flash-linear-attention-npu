@@ -21,7 +21,11 @@ from __future__ import annotations
 
 import torch
 
-from ..ascendc import npu_merge_fwd_bwd_kernel, npu_pre_process_fwd_kernel_merged
+from ..ascendc import (
+    npu_merge_fwd_bwd_kernel,
+    npu_pre_process_bwd_kernel_merged,
+    npu_pre_process_fwd_kernel_merged,
+)
 from .comm import all_gather_into_tensor, pack_hm
 from .context import CHUNK_SIZE, HEAD_DIM, CPContext
 from .decay import warmup_chunks as compute_warmup_chunks
@@ -99,20 +103,26 @@ def correct_intra(hm, *, initial_state=None, seq_map_r2c=None):
     return states
 
 
-def aggregate_hm(hm_rows):
+def aggregate_hm(hm_rows, *, reverse: bool = False):
     """把同一条序列的若干分区摘要 `[P, HV, K, V+K]` 复合成卡级 `(h_card, M_card)`。
 
-    数学与 FlashQLA 的 `aggregate_card_state` 同口径（初值 `h = 0`、`M = I`）::
+    正向（`reverse=False`，初值 `h = 0`、`M = I`）与 FlashQLA 的 `aggregate_card_state`
+    同口径::
 
         h ← M_p @ h + h̃_p
-        M ← M_p @ M          for p = 0 .. P-1
+        M ← M_p @ M            for p = 0 .. P-1
 
-    `M_p` 全零的行表示该分区被 decay-aware 截断（丢弃此前累积的状态），因此不需要额外的
-    fallback mask。
+    反向（`reverse=True`）按逻辑时间逆序复合，用于 `pre_process_bwd` 的 `(E, P)` 摘要::
 
-    `h` 侧复用 `merge_fwd_bwd_kernel` 折叠前 `P-1` 行（`rank < ag_hm 行数` 的约束使得
-    折叠全部 `P` 行会越界），最后一步用一次 matmul 收尾；`M` 侧是 `P-1` 次 128×128 链式
-    matmul。全部在 FP32 下完成，不引入近似。
+        h ← P_p @ h + E_p
+        M ← P_p @ M            for p = P-1 .. 0
+
+    两者都是「左乘 `M_p`」的仿射复合，`M_p` 全零的行表示该分区被 decay-aware 截断
+    （丢弃此前累积的状态），因此不需要额外的 fallback mask。
+
+    `h` 侧复用 `merge_fwd_bwd_kernel` 折叠除首行外的 `P-1` 行（`merge` 要求
+    `rank ∈ [0, 行数)`，折叠全部 `P` 行会越界），首行那一步用一次 matmul 收尾；`M` 侧是
+    `P-1` 次 `[HV, 128, 128]` 链式 matmul。全部在 FP32 下完成，不引入近似。
 
     Returns:
         `(h_card [HV, K, V], M_card [HV, K, K])`，FP32。
@@ -121,11 +131,20 @@ def aggregate_hm(hm_rows):
     if rows == 1:
         return hm_rows[0, :, :, :HEAD_DIM].clone(), hm_rows[0, :, :, HEAD_DIM:].clone()
 
-    entering = merge_states(hm_rows, rows - 1, rows - 1)
-    h_card = hm_rows[-1, :, :, HEAD_DIM:] @ entering + hm_rows[-1, :, :, :HEAD_DIM]
+    if not reverse:
+        # 折叠第 0..P-2 行得到末分区入口状态，再补最后一步。
+        entering = merge_states(hm_rows, rows - 1, rows - 1)
+        h_card = hm_rows[-1, :, :, HEAD_DIM:] @ entering + hm_rows[-1, :, :, :HEAD_DIM]
+        m_card = hm_rows[0, :, :, HEAD_DIM:]
+        for p in range(1, rows):
+            m_card = hm_rows[p, :, :, HEAD_DIM:] @ m_card
+        return h_card, m_card
 
-    m_card = hm_rows[0, :, :, HEAD_DIM:]
-    for p in range(1, rows):
+    # 反向：折叠第 1..P-1 行（`forward=False` 逆序折叠 `[rank+1, rank+N]`），再补第 0 行那一步。
+    entering = merge_states(hm_rows, rows - 1, 0, forward=False)
+    h_card = hm_rows[0, :, :, HEAD_DIM:] @ entering + hm_rows[0, :, :, :HEAD_DIM]
+    m_card = hm_rows[-1, :, :, HEAD_DIM:]
+    for p in range(rows - 2, -1, -1):
         m_card = hm_rows[p, :, :, HEAD_DIM:] @ m_card
     return h_card, m_card
 
@@ -376,3 +395,175 @@ def cp_preprocess_dual_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
     # ---- Stage E：卡内校正，产出 per-partition 入口状态 ----
     states = correct_intra(hm, initial_state=card_h0, seq_map_r2c=cp_context.seq_map_r2c)
     return states, {"hm": hm, "ag_hm": ag_hm, "h_card": h_card, "m_card": m_card}, True
+
+
+# ---------------------------------------------------------------------------
+# 反向 CP（M6）
+# ---------------------------------------------------------------------------
+def prepare_dhm(q, k, w, d_o, dv, g, intra, *, gk=None, scale: float = 1.0,
+                chunk_size: int = CHUNK_SIZE):
+    """对每个卡内分区各调一次 `pre_process_bwd`，堆出 `dhm [P, HV, K, V+K]`（FP32）。
+
+    `pre_process_bwd` 一次只处理一个 `[bos, eos)`，输出 `dhm[HV, K, V+K]`
+    （`[..., :V] = E_r`、`[..., V:] = P_r`），因此卡内 P 段需要 P 次调用。
+    空分区填 `(E = 0, P = I)`——它对折叠没有贡献。
+
+    Args:
+        q / k: `[1, HK, T, K]`；`w`: WY 的 `w [1, HV, T, K]`；
+        d_o / dv: `[1, HV, T, V]`，`dv` 是 `chunk_gdn_bwd_intra` 的 `dv_local`；
+        g / gk: 门控，二选一；`intra`: 卡内分区边界（host list）。
+        scale: 只乘 `Q̄ᵀ dO` 项，通常取 `K^-0.5`。
+
+    Returns:
+        `dhm [P, HV, K, V+K]` FP32。
+    """
+    num_partitions = len(intra) - 1
+    rows = []
+    for p in range(num_partitions):
+        bos, eos = int(intra[p]), int(intra[p + 1])
+        rows.append(None if eos <= bos else npu_pre_process_bwd_kernel_merged(
+            q, k, w, d_o, dv, scale, chunk_size, g=g, gk=gk, cu_seqlens=[bos, eos]))
+    ref = next((r for r in rows if r is not None), None)
+    if ref is None:
+        raise ValueError("prepare_dhm: 所有分区都是空的，无法确定输出 shape。")
+
+    dhm = ref.new_zeros((num_partitions, ref.shape[0], HEAD_DIM, 2 * HEAD_DIM))
+    eye = torch.eye(HEAD_DIM, dtype=dhm.dtype, device=dhm.device)
+    for p, row in enumerate(rows):
+        if row is None:
+            dhm[p, :, :, HEAD_DIM:] = eye
+        else:
+            dhm[p].copy_(row)
+    return dhm
+
+
+def correct_terminal(dhm, *, raw_dht=None, seq_map_r2c=None):
+    """由各分区反向摘要折算出 per-partition 末状态梯度 `[P, HV, K, V]`（FP32）。
+
+    反向链式为 `dH_start(p) = P_p @ dH_end(p) + E_p`，`dH_end(p) = dH_start(p+1)`；
+    每条序列最后一个分区的 `dH_end` 就是该序列的 `raw_dht`。折叠用
+    `merge(forward=False)`（`rank=0, N=e-1-p` 折叠第 `p+1..e-1` 行）。
+
+    Args:
+        dhm: 各分区反向摘要 `[P, HV, K, V+K]`；**会被就地修改**（末分区的 `E` 吸收 `raw_dht`）。
+        raw_dht: 每条序列的末状态梯度 `[R, HV, K, V]`（或 `[HV, K, V]`，广播到每条序列）；
+            None 表示零。
+        seq_map_r2c: 每个原始序列的分区区间 `[start, end)`（成对展平）。None 表示整块
+            `dhm` 属于同一条序列。
+
+    Returns:
+        `dht [P, HV, K, V]` FP32，第 `p` 个分区喂给主反向算子的末状态梯度。
+    """
+    num_partitions = dhm.shape[0]
+    num_v_heads = dhm.shape[1]
+    if seq_map_r2c is None:
+        ranges = [(0, num_partitions)]
+    else:
+        ranges = [(int(seq_map_r2c[2 * i]), int(seq_map_r2c[2 * i + 1]))
+                  for i in range(len(seq_map_r2c) // 2)]
+    if raw_dht is not None and raw_dht.dim() == 3:
+        raw_dht = raw_dht.unsqueeze(0)
+
+    dht = dhm.new_zeros((num_partitions, num_v_heads, HEAD_DIM, HEAD_DIM))
+    for i, (start, end) in enumerate(ranges):
+        tail = (raw_dht[i if raw_dht.shape[0] > 1 else 0]
+                if raw_dht is not None else None)
+        if end <= start:
+            continue
+        if tail is not None:
+            dht[end - 1].copy_(tail)
+        if end - start == 1:
+            continue
+        # 末分区的 `E` 吸收该序列的末状态梯度，之后的折叠以「末状态梯度 = 0」为起点。
+        if tail is not None:
+            dhm[end - 1, :, :, :HEAD_DIM] += dhm[end - 1, :, :, HEAD_DIM:] @ tail
+        for p in range(start, end - 1):
+            # `dhm[p:end]` 的第 0 行（= 分区 p）不参与折叠，`rank=0` 满足 `rank < 行数`。
+            merge_states(dhm[p:end], end - 1 - p, 0, forward=False, out=dht[p])
+    return dht
+
+
+def cp_preprocess_bwd(cp_context: CPContext, q, k, w, d_o, dv, g=None, *, gk=None,
+                      scale: float = 1.0, dht=None, comm=None, async_op=False):
+    """CP 反向预处理：产出本卡**各卡内分区**的末状态梯度 `dht [P, HV, K, V]`（FP32）。
+
+    分层校正（Stage A–E，Stage F 是调用方的主反向计算）：
+
+    - **Stage A**：本卡按 `intra_cu_seqlens` 各分区调一次 `pre_process_bwd`，得到
+      `(E_p, P_p)`。`pre_process_bwd` 无 `Nseq` 维，因此是 P 次调用。
+    - **Stage B**：把**首个本地序列**的各分区反向摘要聚合成卡级 `(E_card, P_card)`
+      （`aggregate_hm(reverse=True)`）。只有首个本地序列可能来自前一张卡，也只有它的卡级
+      反向摘要会被 all-gather 出去。
+    - **Stage C**：all-gather 各卡的卡级 `(E, P)`。
+    - **Stage D**：按 `post_num_ranks` 拓扑**逆序**折算本卡末个本地序列的末状态梯度
+      （末状态梯度来自调用方的 `dht`，吸收进窗口最后一张卡那一行）。
+    - **Stage E**：卡内校正，由各序列的末状态梯度 + 该序列各分区反向摘要，逆序折算出
+      per-partition 末状态梯度。
+    - **Stage F**：主反向计算吃 per-partition `dht` 与 per-partition `initial_state`
+      （调用方负责）。
+
+    反向**不复用前向 `M`**：`merge` 的 GEMM 不转置 `M`，而 `pre_process_bwd` 自产的 `P_r`
+    已经是 `dH_start = P_r @ dH_end + E_r` 口径，因此整条反向链不需要 `Mᵀ`。
+
+    Args:
+        cp_context: `build_dual_context` / `build_inter_context` / `build_cp_context` 的返回值。
+        q / k / w / d_o / dv / g / gk: 见 `prepare_dhm`。
+        scale: 见 `prepare_dhm`。
+        dht: 每条本地序列的末状态梯度 `[N_local, HV, K, V]` 或 `[HV, K, V]`；None 表示零。
+            `post_num_ranks > 0` 时它作为跨卡折叠的末态条件（该文档在窗口末卡结束）。
+        comm: 可注入的通信实现 `(tensor, group) -> (gathered, handle)`。
+        async_op: all-gather 是否异步（异步时本函数内部会 wait）。
+
+    Returns:
+        `(dht, cache, used_cp)`：`dht [P, HV, K, V]` FP32；`cache` 含本卡 `dhm`、gather 后的
+        `ag_hm` 与卡级 `(e_card, p_card)`。
+    """
+    if not (cp_context.is_inter or cp_context.is_intra):
+        raise ValueError("cp_preprocess_bwd 需要 is_inter 或 is_intra 至少一个为 True。")
+
+    intra = cp_context.intra_cu_seqlens
+    chunk = cp_context.chunk_size
+    num_v_heads = w.shape[1]
+    n_local = len(cp_context.cu_seqlens) - 1
+
+    # ---- Stage A：各分区的反向摘要 ----
+    dhm = prepare_dhm(q, k, w, d_o, dv, g, intra, gk=gk, scale=scale, chunk_size=chunk)
+
+    # ---- Stage B：首个本地序列的卡级反向摘要 ----
+    if cp_context.is_intra:
+        first_start = int(cp_context.seq_map_r2c[0])
+        first_end = int(cp_context.seq_map_r2c[1])
+    else:
+        first_start, first_end = 0, 1
+    e_card, p_card = aggregate_hm(dhm[first_start:first_end], reverse=True)
+
+    # ---- Stage C：all-gather 卡级 (E, P) ----
+    ag_hm = None
+    if cp_context.is_inter:
+        ag_hm, handle = gather_hm(pack_hm(e_card, p_card), group=cp_context.group,
+                                  comm=comm, async_op=async_op)
+        if handle is not None:
+            handle.wait()
+
+    # ---- Stage D：跨卡逆序校正本卡末个本地序列的末状态梯度 ----
+    if dht is not None and dht.dim() == 3:
+        dht = dht.unsqueeze(0)
+    raw_dht = (dht.to(torch.float32).clone() if dht is not None
+               else dhm.new_zeros((n_local, num_v_heads, HEAD_DIM, HEAD_DIM)))
+    if raw_dht.shape[0] != n_local:
+        raise ValueError(
+            f"dht 的序列数 ({raw_dht.shape[0]}) 与本卡本地序列数 ({n_local}) 不一致。")
+
+    post = cp_context.post_num_ranks if cp_context.is_inter else 0
+    if post > 0:
+        # 折算窗口：本卡自己 + 排在本卡之后、同属一个文档的 post 张卡；`merge(forward=False)`
+        # 折叠第 `1..post` 行（第 0 行是本卡自己，不参与）。
+        rows = ag_hm[cp_context.rank:cp_context.rank + post + 1].clone()
+        # 窗口末卡是该文档的终点：把调用方给的末状态梯度吸收进那一行的 `E`。
+        rows[-1, :, :, :HEAD_DIM] += rows[-1, :, :, HEAD_DIM:] @ raw_dht[-1]
+        merge_states(rows, post, 0, forward=False, out=raw_dht[-1])
+
+    # ---- Stage E：卡内逆序折算 per-partition 末状态梯度 ----
+    seq_map = cp_context.seq_map_r2c if cp_context.is_intra else None
+    dht_out = correct_terminal(dhm, raw_dht=raw_dht, seq_map_r2c=seq_map)
+    return dht_out, {"dhm": dhm, "ag_hm": ag_hm, "e_card": e_card, "p_card": p_card}, True

@@ -33,11 +33,14 @@ from .decay import chunk_end_decay, warmup_chunks
 from .preprocess import (
     aggregate_hm,
     correct_intra,
+    correct_terminal,
+    cp_preprocess_bwd,
     cp_preprocess_dual_fwd,
     cp_preprocess_fwd,
     cp_preprocess_inter_fwd,
     gather_hm,
     merge_states,
+    prepare_dhm,
     prepare_hm,
 )
 
@@ -56,9 +59,12 @@ __all__ = [
     "merge_states",
     "aggregate_hm",
     "correct_intra",
+    "correct_terminal",
+    "prepare_dhm",
     "cp_preprocess_fwd",
     "cp_preprocess_inter_fwd",
     "cp_preprocess_dual_fwd",
+    "cp_preprocess_bwd",
     "all_gather_into_tensor",
     "pack_hm",
     "unpack_hm",
