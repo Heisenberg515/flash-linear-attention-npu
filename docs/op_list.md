@@ -29,6 +29,7 @@ Ascend C 使用 `fla_npu.ops.ascendc`，同时提供带 `npu_` 前缀和不带�
 | GDN | [`npu_chunk_local_cumsum`](../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_local_cumsum/README.md) | `chunk_local_cumsum` | 门控 chunk 内累加 | 已弃用（日落）；2027年1月15日（v26.12.0）移除；替代：`npu_chunk_gated_delta_rule_fwd` |
 | GDN | [`npu_chunk_scaled_dot_kkt`](../fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_scaled_dot_kkt/README.md) | `chunk_scaled_dot_kkt` | chunk 内缩放点积 | 已弃用（日落）；2027年1月15日（v26.12.0）移除；替代：`npu_chunk_gated_delta_rule_fwd` |
 | GDN | [`npu_recompute_w_u_fwd`](../fla/ops/ascendc/gdn/chunk_gdn_fwd/recompute_w_u_fwd/README.md) | `recompute_w_u_fwd` | 重计算 w/u 中间量 | 已弃用（日落）；2027年1月15日（v26.12.0）移除；替代：`npu_chunk_gated_delta_rule_fwd` / `npu_chunk_gated_delta_rule_bwd` |
+| CP | [`npu_aggregate_hm`](../fla/ops/ascendc/cp/aggregate_hm/README.md) | `aggregate_hm` | 卡级 `(h, M)` 聚合（Dual CP） | 仅 Ascend950 |
 | KDA | [`npu_chunk_kda_fwd`](../fla/ops/ascendc/kda/chunk_kda_fwd/README.md) | `chunk_kda_fwd` | chunk 前向 | - |
 | KDA | [`npu_chunk_kda_fwd_prepare`](../fla/ops/ascendc/kda/chunk_kda_fwd_prepare/README.md) | `chunk_kda_fwd_prepare` | 前向预处理 | - |
 | KDA | [`npu_chunk_kda_fwd_finalize`](../fla/ops/ascendc/kda/chunk_kda_fwd_finalize/README.md) | `chunk_kda_fwd_finalize` | 前向收尾 | - |

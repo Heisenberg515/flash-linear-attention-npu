@@ -22,6 +22,7 @@ from __future__ import annotations
 import torch
 
 from ..ascendc import (
+    npu_aggregate_hm,
     npu_merge_fwd_bwd_kernel,
     npu_pre_process_bwd_kernel_merged,
     npu_pre_process_fwd_kernel_merged,
@@ -103,7 +104,7 @@ def correct_intra(hm, *, initial_state=None, seq_map_r2c=None):
     return states
 
 
-def aggregate_hm(hm_rows, *, reverse: bool = False):
+def aggregate_hm(hm_rows, *, reverse: bool = False, fused: bool = True):
     """把同一条序列的若干分区摘要 `[P, HV, K, V+K]` 复合成卡级 `(h_card, M_card)`。
 
     正向（`reverse=False`，初值 `h = 0`、`M = I`）与 FlashQLA 的 `aggregate_card_state`
@@ -120,13 +121,19 @@ def aggregate_hm(hm_rows, *, reverse: bool = False):
     两者都是「左乘 `M_p`」的仿射复合，`M_p` 全零的行表示该分区被 decay-aware 截断
     （丢弃此前累积的状态），因此不需要额外的 fallback mask。
 
-    `h` 侧复用 `merge_fwd_bwd_kernel` 折叠除首行外的 `P-1` 行（`merge` 要求
-    `rank ∈ [0, 行数)`，折叠全部 `P` 行会越界），首行那一步用一次 matmul 收尾；`M` 侧是
-    `P-1` 次 `[HV, 128, 128]` 链式 matmul。全部在 FP32 下完成，不引入近似。
+    Args:
+        hm_rows: 同一序列的各分区摘要 `[P, HV, K, V+K]`（FP32）。
+        reverse: 是否按逻辑时间逆序复合。
+        fused: True 走融合算子 `aggregate_hm`（**仅 Ascend950**）；False 走组合实现
+            （`merge` 折叠除首行外的 `P-1` 行 + 一次 matmul 收尾 + `P-1` 次链式 matmul），
+            两条路径数学等价、精度同级，组合实现用于非 950 平台。
 
     Returns:
         `(h_card [HV, K, V], M_card [HV, K, K])`，FP32。
     """
+    if fused:
+        return npu_aggregate_hm(hm_rows, forward=not reverse)
+
     rows = hm_rows.shape[0]
     if rows == 1:
         return hm_rows[0, :, :, :HEAD_DIM].clone(), hm_rows[0, :, :, HEAD_DIM:].clone()

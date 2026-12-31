@@ -1,0 +1,330 @@
+[
+ {
+  "id": 0,
+  "default_seed": null,
+  "name": "aggregate_hm_0000_perf",
+  "aclnn_name": "AggregateHm",
+  "triton_name": null,
+  "kernel_name": null,
+  "version": "v2.1",
+  "expected_error_msg": null,
+  "api": "pytorch",
+  "api_type": "executor_aggregate_hm",
+  "aclnn_api_type": "aclnn_function",
+  "triton_api_type": "triton_function",
+  "fusion_api_type": "fusion_function",
+  "fusion_mode": null,
+  "dist_api_type": "dist_function",
+  "kernel_api_type": "kernel_function",
+  "backward": false,
+  "standard": {
+   "acc": "mixed_tolerance_bm",
+   "perf": "not_key",
+   "mem": 1.1
+  },
+  "outputs": null,
+  "inputs": [
+   {
+    "name": "ag_hm",
+    "type": "tensor",
+    "required": true,
+    "dtype": "fp32",
+    "shape": [
+     4,
+     4,
+     128,
+     256
+    ],
+    "range_values": {
+     "name": "nd",
+     "mean": [
+      -0.016831521015874092,
+      0.016831521015874092
+     ],
+     "std": [
+      0.019042692236813534,
+      0.19042692236813533
+     ],
+     "range": null
+    },
+    "backward": true,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   },
+   {
+    "name": "forward",
+    "type": "attr",
+    "required": true,
+    "dtype": "attr_bool",
+    "shape": null,
+    "range_values": false,
+    "backward": false,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   }
+  ],
+  "acl_json": "",
+  "method_inputs": null,
+  "tensor_input": null,
+  "compute_times": null,
+  "save_name": null,
+  "uuid": null,
+  "downloaded": false,
+  "is_boundary": false,
+  "xrun_cs_name": null,
+  "xrun_data": null,
+  "strategy": null
+ },
+ {
+  "id": 1,
+  "default_seed": null,
+  "name": "aggregate_hm_0001_perf",
+  "aclnn_name": "AggregateHm",
+  "triton_name": null,
+  "kernel_name": null,
+  "version": "v2.1",
+  "expected_error_msg": null,
+  "api": "pytorch",
+  "api_type": "executor_aggregate_hm",
+  "aclnn_api_type": "aclnn_function",
+  "triton_api_type": "triton_function",
+  "fusion_api_type": "fusion_function",
+  "fusion_mode": null,
+  "dist_api_type": "dist_function",
+  "kernel_api_type": "kernel_function",
+  "backward": false,
+  "standard": {
+   "acc": "mixed_tolerance_bm",
+   "perf": "not_key",
+   "mem": 1.1
+  },
+  "outputs": null,
+  "inputs": [
+   {
+    "name": "ag_hm",
+    "type": "tensor",
+    "required": true,
+    "dtype": "bf16",
+    "shape": [
+     4,
+     4,
+     128,
+     256
+    ],
+    "range_values": {
+     "name": "nd",
+     "mean": [
+      -0.016831521015874092,
+      0.016831521015874092
+     ],
+     "std": [
+      0.019042692236813534,
+      0.19042692236813533
+     ],
+     "range": null
+    },
+    "backward": true,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   },
+   {
+    "name": "forward",
+    "type": "attr",
+    "required": true,
+    "dtype": "attr_bool",
+    "shape": null,
+    "range_values": true,
+    "backward": false,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   }
+  ],
+  "acl_json": "",
+  "method_inputs": null,
+  "tensor_input": null,
+  "compute_times": null,
+  "save_name": null,
+  "uuid": null,
+  "downloaded": false,
+  "is_boundary": false,
+  "xrun_cs_name": null,
+  "xrun_data": null,
+  "strategy": null
+ },
+ {
+  "id": 2,
+  "default_seed": null,
+  "name": "aggregate_hm_0002_perf",
+  "aclnn_name": "AggregateHm",
+  "triton_name": null,
+  "kernel_name": null,
+  "version": "v2.1",
+  "expected_error_msg": null,
+  "api": "pytorch",
+  "api_type": "executor_aggregate_hm",
+  "aclnn_api_type": "aclnn_function",
+  "triton_api_type": "triton_function",
+  "fusion_api_type": "fusion_function",
+  "fusion_mode": null,
+  "dist_api_type": "dist_function",
+  "kernel_api_type": "kernel_function",
+  "backward": false,
+  "standard": {
+   "acc": "mixed_tolerance_bm",
+   "perf": "not_key",
+   "mem": 1.1
+  },
+  "outputs": null,
+  "inputs": [
+   {
+    "name": "ag_hm",
+    "type": "tensor",
+    "required": true,
+    "dtype": "bf16",
+    "shape": [
+     4,
+     4,
+     128,
+     256
+    ],
+    "range_values": {
+     "name": "nd",
+     "mean": [
+      -0.016831521015874092,
+      0.016831521015874092
+     ],
+     "std": [
+      0.019042692236813534,
+      0.19042692236813533
+     ],
+     "range": null
+    },
+    "backward": true,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   },
+   {
+    "name": "forward",
+    "type": "attr",
+    "required": true,
+    "dtype": "attr_bool",
+    "shape": null,
+    "range_values": false,
+    "backward": false,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   }
+  ],
+  "acl_json": "",
+  "method_inputs": null,
+  "tensor_input": null,
+  "compute_times": null,
+  "save_name": null,
+  "uuid": null,
+  "downloaded": false,
+  "is_boundary": false,
+  "xrun_cs_name": null,
+  "xrun_data": null,
+  "strategy": null
+ },
+ {
+  "id": 3,
+  "default_seed": null,
+  "name": "aggregate_hm_0003_perf",
+  "aclnn_name": "AggregateHm",
+  "triton_name": null,
+  "kernel_name": null,
+  "version": "v2.1",
+  "expected_error_msg": null,
+  "api": "pytorch",
+  "api_type": "executor_aggregate_hm",
+  "aclnn_api_type": "aclnn_function",
+  "triton_api_type": "triton_function",
+  "fusion_api_type": "fusion_function",
+  "fusion_mode": null,
+  "dist_api_type": "dist_function",
+  "kernel_api_type": "kernel_function",
+  "backward": false,
+  "standard": {
+   "acc": "mixed_tolerance_bm",
+   "perf": "not_key",
+   "mem": 1.1
+  },
+  "outputs": null,
+  "inputs": [
+   {
+    "name": "ag_hm",
+    "type": "tensor",
+    "required": true,
+    "dtype": "fp32",
+    "shape": [
+     4,
+     4,
+     128,
+     256
+    ],
+    "range_values": {
+     "name": "nd",
+     "mean": [
+      -0.016831521015874092,
+      0.016831521015874092
+     ],
+     "std": [
+      0.019042692236813534,
+      0.19042692236813533
+     ],
+     "range": null
+    },
+    "backward": true,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   },
+   {
+    "name": "forward",
+    "type": "attr",
+    "required": true,
+    "dtype": "attr_bool",
+    "shape": null,
+    "range_values": true,
+    "backward": false,
+    "align_32B": null,
+    "outlier_values": null,
+    "format": null,
+    "is_transpose": false,
+    "transpose_id": null
+   }
+  ],
+  "acl_json": "",
+  "method_inputs": null,
+  "tensor_input": null,
+  "compute_times": null,
+  "save_name": null,
+  "uuid": null,
+  "downloaded": false,
+  "is_boundary": false,
+  "xrun_cs_name": null,
+  "xrun_data": null,
+  "strategy": null
+ }
+]

@@ -2377,6 +2377,26 @@ def npu_chunk_kda_bwd(q, k, v, beta, gk, Aqk, Akk, w, qg, kg, v_new, h, d_o,
     return tuple(restored)
 
 
+def npu_aggregate_hm(ag_hm, *, forward=True):
+    """CP 卡级聚合：把同一条序列的各分区 `(He | M)` 复合成卡级 `(h_card, M_card)`。
+
+    `ag_hm [S, HV, 128, 256]`（前 128 列是 `He`、后 128 列是 `M`），返回
+    `(h_card, M_card)`，两者都是 `[HV, 128, 128]`、与 `ag_hm` 同 dtype。
+
+    - `forward=True`：`h ← M_p @ h + He_p`、`M ← M_p @ M`，`p = 0 .. S-1`，初值
+      `h = 0`、`M = I`（正向状态折叠）；
+    - `forward=False`：同一条递推从第 `S-1` 行逆序走到第 0 行，用于
+      `pre_process_bwd` 的 `(E, P)` 摘要。
+
+    与 `npu_merge_fwd_bwd_kernel` 的区别：本算子**一次吃掉全部 S 行**、同时产出 `h` 与
+    `M` 两块，且输出是新分配的张量（不做原地写）。
+    """
+
+    return _op("npu_aggregate_hm")(
+        ag_hm, bool(forward), _current_stream_ptr(),
+    )
+
+
 def npu_merge_fwd_bwd_kernel(
         h, ag_hm, pre_or_post_num_ranks, rank, *, forward=True,
         state_v_first=False):

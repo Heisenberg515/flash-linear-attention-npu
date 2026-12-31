@@ -65,6 +65,7 @@ _ASCENDC_OPS = (
     "npu_chunk_kda_bwd_prepare",
     "npu_chunk_kda_bwd_finalize",
     "npu_merge_fwd_bwd_kernel",
+    "npu_aggregate_hm",
     "npu_kda_gate_cumsum",
     "npu_recurrent_kda",
     "npu_kda_recoverssm_commit_compact_fused",

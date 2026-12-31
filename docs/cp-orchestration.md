@@ -297,8 +297,9 @@ device 时间，两者对大 shape 接近。
 - `num_warmup_chunks` 的截断路径**只在 Ascend950（dav-3510）实现**；A2/A3 上 host tiling 显式
   拒绝非空值。因此 `cp_preprocess_inter_fwd`（Stage 1 用 `K = 0` 跳过非末段）与
   `cp_preprocess_fwd` 的截断模式目前都要求 Ascend950。
-- Dual CP 的卡级 `(h, M)` 聚合目前是**组合实现**（`merge` + 链式 matmul，见 §15.2），
-  不是融合算子；融合算子 `aggregate_hm` 列为后续优化项。
+- Dual CP 的卡级 `(h, M)` 聚合有两条等价路径（见 §15.2）：融合算子 `aggregate_hm`
+  （**仅 Ascend950**）与组合实现（`merge` + 链式 matmul，`fused=False`）。非 950 平台必须显式
+  传 `fused=False`，否则会因缺 aclnn 符号而报错。
 - 反向 CP 链（§16）用**融合反向算子** `chunk_gated_delta_rule_bwd` 吃 per-partition
   `initial_state` / `dht`；因此 wheel 必须包含 `chunk_gated_delta_rule_bwd` 与
   `chunk_gdn_bwd_intra`（`pre_process_bwd` 已随 CP 三算子在包内）。分解链
@@ -370,7 +371,7 @@ zigzag 布局。前者需要申请第二张空闲卡；后者需要额外的重�
 一条本地序列，因此也只有它的卡级 `(h, M)` 会被 all-gather 出去（与 FlashQLA
 `_inter_correct_fwd` 收集 `h_seq[-1:]` 同口径）。
 
-### 15.2 卡级 `(h, M)` 聚合的组合实现
+### 15.2 卡级 `(h, M)` 聚合：融合算子 + 组合兜底
 
 数学与 FlashQLA `aggregate_card_state` 同口径（初值 `h = 0`、`M = I`）：
 
@@ -381,15 +382,18 @@ M ← M_p @ M            for p = 0 .. P-1
 
 `M_p` 全零的行即 decay-aware 截断行（丢弃此前累积状态），因此**不需要额外的 fallback mask**。
 
-当前实现不新增算子，全部用现有能力拼出：
+两条等价的实现路径（`aggregate_hm(hm_rows, *, reverse=False, fused=True/False)`）：
 
-- `h` 侧：`merge_fwd_bwd_kernel` 折叠前 `P-1` 行得到末分区入口状态，再补一次 matmul
-  （`merge` 要求 `rank < ag_hm 行数`，折叠全部 `P` 行会越界）；
-- `M` 侧：`P-1` 次 `[HV, 128, 128]` FP32 链式 matmul。
+- **融合算子**（默认，仅 Ascend950）：`fla/ops/ascendc/cp/aggregate_hm/`。一次 launch 内跑**两趟
+  同一条 merge 链**——第一趟累加 `h`（每步加 `h̃_p`），第二趟累加 `M`（不加），两趟共用同一串
+  `M_p`；Cube 侧完全相同，只有 Vector 侧按 `pass` 分支。算子契约见
+  [README](../fla/ops/ascendc/cp/aggregate_hm/README.md)、`docs/api.md` 与 `docs/design.md`。
+- **组合实现**（`fused=False`，非 950 平台）：`merge_fwd_bwd_kernel` 折叠除首行外的 `P-1` 行 +
+  一次 matmul 收尾（`h` 侧），加 `P-1` 次 `[HV, 128, 128]` 链式 matmul（`M` 侧）。全程 FP32，
+  不引入近似。
 
-全程 FP32，不引入近似（仿射复合精确）。**融合算子 `aggregate_hm` 仍是后续优化项**：
-实测组合实现占 Dual CP 预处理耗时的 12%–23%（见 §15.3），融合后预期能省下其中的大部分，
-但对整链收益有限，因此先落功能、再按数据决定是否投入算子开发。
+两条路径**逐位一致**（同进程 A/B，`max|diff| = 0`），精度同级；融合算子把 `P+1` 次 kernel
+启动压成 1 次。实测加速见 §18。
 
 ### 15.3 实测（单卡 Ascend950PR，单进程多 rank 模拟，warmup 5 + 20 次取中位数）
 
@@ -411,18 +415,21 @@ M ← M_p @ M            for p = 0 .. P-1
 
 预处理耗时对照（末卡，`pre_num_ranks > 0`，跨卡折算真实发生）：
 
-| 配置 | Dual CP | 朴素两级（inter 一遍 + intra 一遍） | 比值 | 其中 `aggregate_hm` |
+| 配置 | Dual CP | 朴素两级（inter 一遍 + intra 一遍） | 比值 | 其中 `aggregate_hm`（融合） |
 | --- | --- | --- | --- | --- |
-| T=4096, HV=4, world=2, P=2 | 0.329 ms | 0.396 ms | 1.21× | 0.076 ms（23%） |
-| T=4096, HV=4, world=2, P=4 | 0.422 ms | 0.463 ms | 1.10× | 0.091 ms（21%） |
-| T=4096, HV=4, world=4, P=4 | 0.425 ms | 0.466 ms | 1.09× | 0.092 ms（22%） |
-| T=16384, HV=8, world=2, P=2 | 0.617 ms | 1.113 ms | 1.80× | 0.077 ms（12%） |
-| T=16384, HV=8, world=2, P=4 | 0.563 ms | 1.117 ms | 1.98× | 0.094 ms（17%） |
-| T=16384, HV=8, world=4, P=4 | 0.427 ms | 0.726 ms | 1.70× | 0.094 ms（22%） |
+| T=4096, HV=4, world=2, P=2 | 0.217 ms | 0.363 ms | 1.67× | 0.040 ms（18%） |
+| T=4096, HV=4, world=2, P=4 | 0.257 ms | 0.368 ms | 1.43× | 0.072 ms（28%） |
+| T=4096, HV=4, world=4, P=4 | 0.253 ms | 0.304 ms | 1.20× | 0.071 ms（28%） |
+| T=16384, HV=8, world=2, P=2 | 0.526 ms | 1.091 ms | 2.07× | 0.040 ms（8%） |
+| T=16384, HV=8, world=2, P=4 | 0.549 ms | 1.126 ms | 2.05× | 0.074 ms（14%） |
+| T=16384, HV=8, world=4, P=4 | 0.398 ms | 0.701 ms | 1.76× | 0.072 ms（18%） |
+
+（本表是融合算子落地后的实测；组合实现下的同一张表是 0.324–0.563 ms / 1.08×–2.01×，
+见 §18 的同进程 A/B。）
 
 要点：
 
-1. **Dual CP 始终快于朴素两级组合**（1.09×–1.98×），因为它只算**一遍** `pre_process_fwd`；
+1. **Dual CP 始终快于朴素两级组合**（1.20×–2.07×），因为它只算**一遍** `pre_process_fwd`；
    朴素两级要先按整段算卡级摘要、再按分区算一遍。收益随 T 增大而变大（序列越长，
    两遍摘要的固定开销越被摊薄）。
 2. **没有达到论文的 4.52×**（8.617 ms → 1.907 ms）：论文口径与硬件、shape 都不同，
@@ -498,6 +505,11 @@ M ← M_p @ M            for p = 0 .. P-1
 | `examples/cp_decay_verify.py` | T=8192 快衰减静态 K=2 −8.0%、K=8 −10.4%，与 §14.1 一致 |
 | `examples/cp_dual_verify.py` | 16 组全通过；预处理比值 1.08×–2.01× |
 | `examples/cp_bwd_verify.py` | 12 组全通过 |
+| ATK `aggregate_hm` accuracy | **200/200 Pass**（值域按链长标定，见 `tests/atk/aggregate_hm/README.md`） |
+| ATK `aggregate_hm` determinism | 6/6 Pass |
+| ATK `aggregate_hm` performance | 4 例，无失败 |
+| `aggregate_hm` vs CPU FP64 标杆 | 最大相对误差 7.86e-07 |
+| `aggregate_hm` 融合 vs 组合 | 逐位一致（`max|diff| = 0`） |
 
 **关于 `pre_process_bwd_kernel_merged` 的 13 个反向拦截用例**：这 13 条都是「期望算子拦截」的负例
 （`g` 与 `gk` 同时非空、`K` 越界、`Hv % Hk != 0`、`B > 1` 等），失败发生在 **ATK 的 CPU 标杆节点**
@@ -511,3 +523,69 @@ M ← M_p @ M            for p = 0 .. P-1
 
 **mssanitizer 未在本轮重跑**：内存检测需要用 `--sanitizer` 重新编包，本轮为纳入反向算子重编的是
 普通包；D2 阶段的 6/6 mssanitizer 结论仍然有效（算子源码未变）。
+
+## 18. 融合聚合算子 `aggregate_hm`（M5-b）
+
+### 18.1 交付内容
+
+按 `docs/agents/` 五阶段（01 接口确认 → 02 标杆 → 03 设计 → 04 开发 → 05 测试）新增算子
+`fla/ops/ascendc/cp/aggregate_hm/`，补齐计划 §6「扩展（算子层）」清单里 M5 的最后一项：
+
+- **01**：[docs/api.md](../fla/ops/ascendc/cp/aggregate_hm/docs/api.md)——签名、输入/属性/输出、
+  数学语义、边界与错误行为、支持范围（**仅 Ascend950**）、性能目标；
+- **02**：[scripts/aggregate_hm_cpu.py](../tests/atk/aggregate_hm/scripts/aggregate_hm_cpu.py)
+  独立 FP64 CPU 标杆 + 值域校准（见 §18.3）；
+- **03**：[docs/design.md](../fla/ops/ascendc/cp/aggregate_hm/docs/design.md)（规则版本 V2）——
+  「同一条 merge 链跑两趟」的核心观察、Stage 划分、资源账本、分核与两趟取舍；
+- **04**：`op_host`（def / infershape / tiling / L0 / aclnn）+ `op_kernel`（struct / common /
+  arch35 Cube / arch35 Vector / 入口）+ Stable-ABI 适配器 `stable_aggregate_hm.cpp` +
+  `_stable.py` 入口 `npu_aggregate_hm`；
+- **05**：ATK 三套用例（精度 200 / 确定性 6 / 性能 4）+ [ATK README](../tests/atk/aggregate_hm/README.md)
+  + 算子 [README](../fla/ops/ascendc/cp/aggregate_hm/README.md) 验收记录。
+
+编排层 `aggregate_hm(hm_rows, *, reverse=False, fused=True)` 默认走融合算子，`fused=False` 保留
+组合实现供非 950 平台使用；两条路径逐位一致。
+
+### 18.2 验收（单卡 Ascend950PR）
+
+| 项 | 结果 |
+| --- | --- |
+| ATK accuracy | **200/200 Pass** |
+| ATK determinism | **6/6 Pass** |
+| ATK performance | 4 例，无失败 |
+| vs CPU FP64 标杆 | 最大相对误差 **7.86e-07**（FP32 机器精度） |
+| 融合 vs 组合 | **逐位一致**（`max|diff| = 0`） |
+| `stable_coverage.py` | `npu_aggregate_hm` 四项全 True |
+
+融合 vs 组合的同进程 A/B（warmup 10 + 40 次取中位数）：
+
+| `S` | `HV=4` | `HV=8` | `HV=32` |
+| --- | --- | --- | --- |
+| 2 | 1.53× | 1.52× | 1.37× |
+| 4 | 1.06× | 1.14× | 1.33× |
+| 8 | 0.97× | 1.05× | 1.24× |
+
+收益集中在 CP 实际使用的 `S ≤ 4`（`S=2` 时 1.5×）；`S=8` 时「两趟各读一遍 `M_p`」的代价与组合
+实现的批量 matmul 打平。端到端上，Dual CP 预处理从 0.324–0.563 ms 降到 0.217–0.549 ms，
+相对朴素两级的比值从 1.08×–2.01× 提升到 **1.20×–2.07×**（§15.3）。
+
+### 18.3 值域校准（首轮 11 例失败的根因）
+
+首轮 ATK 精度 200 例中有 **11 例失败，全部是 `S=8`**。定位结论是**值域问题、不是 kernel 缺陷**：
+
+- `ag_hm` 的 `M` 是**衰减转移矩阵**，真实 CP 路径下谱半径 `<= 1`，折叠 `S` 行不放大；
+- 随机矩阵（iid，均值 `mu`、标准差 `sigma`）的谱半径约 `max(|128·mu|, sigma·√128)`，名义
+  `[-5, 5]` 域下 `S=8` 的结果量级达到 **5.4e+11**；
+- 此时 FP32 链的**相对**误差仍只有 ~5e-07（CPU 上 FP32 vs FP64 实测，`S ∈ {2,4,8}` × 三档值域
+  全部如此），但**绝对**误差在近零元素上超过 ATK 的 `0.01` 限值，失败形态正是
+  「abs_error 同时大于 max_abs_error_limit 和 32 倍 ULP」。
+
+因此 generator 按链长把值域标定到期望谱半径 `10 ** (1/(S-1))`（结果量级保持 O(10)）。这是
+**值域校准而不是放宽容差**：算子在整个值域上的相对精度都保持在 FP32 机器精度量级，标定只是让
+用例落在算子的真实输入域内。标定表与逐档数值见
+[ATK README](../tests/atk/aggregate_hm/README.md#值域校准为什么不能直接用--5-5)。
+
+### 18.4 未覆盖
+
+- **mssanitizer**：需要 `--sanitizer` 重新编包，本轮编的是普通包。
+- **A2/A3**：OpDef 只登记 `ascend950`，A2/A3 上必须用 `fused=False` 的组合实现。

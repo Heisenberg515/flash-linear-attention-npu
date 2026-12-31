@@ -15,6 +15,7 @@
 #include "stable_stream_probe.cpp"
 #include "stable_kda_recoverssm_commit_compact_fused.cpp"
 
+#include "stable_aggregate_hm.cpp"
 #include "stable_causal_conv1d.cpp"
 #include "stable_causal_conv1d_bwd.cpp"
 #include "stable_causal_conv1d_fn.cpp"
@@ -139,6 +140,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_chunk_gated_delta_rule_bwd_finalize);
   m.def(kSchema_chunk_kda_bwd);
   m.def(kSchema_chunk_gated_delta_rule_bwd);
+  m.def(kSchema_aggregate_hm);
   m.def(kSchema_merge_fwd_bwd_kernel);
   m.def(kSchema_pre_process_fwd_kernel_merged);
   m.def(kSchema_pre_process_bwd_kernel_merged);
@@ -237,6 +239,8 @@ static void register_implementations(StableLibrary& m) {
       "npu_chunk_gated_delta_rule_bwd",
       &fla_npu_stable::stable::boxed_adapter<
           run_npu_chunk_gated_delta_rule_bwd>);
+  m.impl("npu_aggregate_hm",
+         &fla_npu_stable::stable::boxed_adapter<run_npu_aggregate_hm>);
   m.impl("npu_merge_fwd_bwd_kernel",
          &fla_npu_stable::stable::boxed_adapter<run_npu_merge_fwd_bwd_kernel>);
   m.impl("npu_pre_process_fwd_kernel_merged",
