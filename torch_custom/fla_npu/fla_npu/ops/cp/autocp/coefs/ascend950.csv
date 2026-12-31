@@ -1,0 +1,9 @@
+# Auto CP 延迟模型系数（ascend950，AIC=28）
+# 口径：wall clock（含 kernel 启动），warmup 5 + 20 次取中位数，单位 us
+# 模型：t = a * ceil(Nwork/AIC) * 链长 + b * Nwork + c
+# 由 examples/cp_autocp_calib.py 拟合；NV 系数不可复用
+op,a,b,c
+pre_process_fwd,5.384895,0.461717,49.175833
+merge,6.329810,-0.531392,42.321354
+fwd_h,2.066489,-0.228574,71.643246
+fwd_o,1.513753,0.047465,48.236388

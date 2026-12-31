@@ -5,9 +5,10 @@
 两种模式：
 
 - **标定模式**（存在 `coefs/<soc>.csv`）：用延迟模型 `t̂ = a·d + b·R + c` 预测「不切段」
-  与「切段」两条路径的耗时，要求相对收益 > `margin`（默认 5%）才建议开 CP。系数必须在
-  目标 SoC 上用 `msprof op` 采 `pre_process_fwd` / `merge` / `fwd_h` / `fwd_o` 拟合，
-  **NV 的系数不可复用**。
+  与「切段」两条路径的耗时，要求相对收益 > `margin`（默认 5%）才建议开 CP。两条路径都算
+  `fwd_h` + `fwd_o`，切段路径再加 `pre_process_fwd` 与卡内折叠的 `(P-1)` 次 `merge`。
+  系数必须在目标 SoC 上采 `pre_process_fwd` / `merge` / `fwd_h` / `fwd_o` 拟合
+  （`examples/cp_autocp_calib.py`，wall clock 含启动开销），**NV 的系数不可复用**。
 - **启发式模式**（未标定）：按 `L_cp* ∝ √(B·H·Lc / P)`（`P` = AIC 数）给出每分区 chunk 上限，
   并用「最长序列是否够长到摊掉 CP 固定开销」做门槛。**不做收益预测**（`predicted_gain`
   为 `None`），避免用未标定的数字做决策。
@@ -131,25 +132,30 @@ def decide(num_chunks, num_v_heads: int, *, aic_num: int = 28, chunk_size: int =
                     f"（is_train={is_train}）。"))
 
     # 标定模式：比较「不切段」与「切段」两条路径的预测耗时。
-    # 单链时长 ∝ 该链 chunk 数：切段后最长分区只有 max_local_chunks 个 chunk，
-    # 这是 CP 的并行度收益来源；工作项数变多则是它的代价。
+    # 两条路径都跑 fwd_h + fwd_o；切段路径额外付 pre_process_fwd（一次，work = 分区数 × HV）
+    # 与卡内折叠的 (P-1) 次 merge（每次 work = HV、链长 = 折叠行数）。切段后主链链长变短、
+    # 工作项变多，这正是 CP 的并行度收益来源；merge 的 (P-1) 次启动开销则是它的主要代价。
     work_plain = num_seqs * heads
     work_cp = num_partitions * heads
     chain_plain = max(chunks) * chunk_us
     chain_cp = max_local_chunks * chunk_us
+    merge_chain = max(1, num_partitions // 2)
     try:
-        t_plain = _predict(coefs, "plain", work_plain, aic, chain_plain)
+        t_plain = (_predict(coefs, "fwd_h", work_plain, aic, chain_plain)
+                   + _predict(coefs, "fwd_o", work_plain, aic, chain_plain))
         t_cp = (_predict(coefs, "pre_process_fwd", work_cp, aic, chain_cp)
-                + _predict(coefs, "merge", work_cp, aic, chain_cp))
+                + _predict(coefs, "fwd_h", work_cp, aic, chain_cp)
+                + _predict(coefs, "fwd_o", work_cp, aic, chain_cp)
+                + (num_partitions - 1) * _predict(coefs, "merge", heads, aic, merge_chain))
     except KeyError as exc:
         raise ValueError(
             f"decide: coefs/{soc}.csv 缺少 {exc.args[0]!r} 行；"
-            "需要 plain / pre_process_fwd / merge 三组 (a, b, c)。") from exc
+            "需要 pre_process_fwd / merge / fwd_h / fwd_o 四组 (a, b, c)。") from exc
 
     gain = (t_plain - t_cp) / t_plain if t_plain > 0 else -1.0
     use_cp = gain > margin
     return AutoCPAdvice(
         use_cp=use_cp, num_partitions=num_partitions if use_cp else num_seqs,
         max_local_chunks=max_local_chunks, predicted_gain=gain, model="calibrated",
-        reason=(f"预测不切段 {t_plain:.3f} vs 切段 {t_cp:.3f}（相对收益 {gain:+.2%}，"
+        reason=(f"预测不切段 {t_plain:.1f} us vs 切段 {t_cp:.1f} us（相对收益 {gain:+.2%}，"
                 f"门槛 {margin:.0%}）。"))

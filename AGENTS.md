@@ -30,7 +30,10 @@
 | 创建或更新 Issue，包括为 PR 创建关联 Issue | [`docs/agents/issue-submission.md`](docs/agents/issue-submission.md)、当前 Issue 模板和 `docs/repository-rules.md` |
 | 修改 PR、分支、CODEOWNERS 或 CI 规则 | `docs/repository-rules.md`、`.github/pull_request_template.md` 和现有 workflow |
 | 修改 Triton 算子 | 当前 Triton 实现、导出入口、对应测试和 README，并采用 Triton 对应的实现约束 |
+| 修改框架适配层 `integrations/`（vLLM-Ascend / MindSpeed 的 CP 胶水） | [`integrations/README.md`](integrations/README.md) 与 `docs/cp-orchestration.md` 的责任边界（§10 F1–F7）。**不走 `docs/agents/` 五阶段**：它不是算子交付物、不进 wheel（`setup.py` 只收 `fla_npu*`）、框架包只 lazy import |
 
 前一阶段的结论发生变化时，从最早受影响的阶段重新执行后续阶段。
+
+`integrations/` 与库内编排层（`torch_custom/fla_npu/fla_npu/ops/cp/`）的分工：库内只做机制（不建组、不 padding、不重排 token、不持有 state、通信实现可注入）；`integrations/` 只做从框架取 group / token 切分 / state pool / capture 约束的薄胶水，框架侧可以完全不采用它而直接调库内细粒度 API。
 
 目录索引、阶段输入输出和按任务阅读顺序见 `docs/agents/README.md`。
