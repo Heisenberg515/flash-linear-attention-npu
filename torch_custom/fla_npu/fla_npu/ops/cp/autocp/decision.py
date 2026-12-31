@@ -9,22 +9,29 @@
   `fwd_h` + `fwd_o`，切段路径再加 `pre_process_fwd` 与卡内折叠的 `(P-1)` 次 `merge`。
   系数必须在目标 SoC 上采 `pre_process_fwd` / `merge` / `fwd_h` / `fwd_o` 拟合
   （`examples/cp_autocp_calib.py`，wall clock 含启动开销），**NV 的系数不可复用**。
+  标定模式下会**枚举 wave 边界候选**（每分区 chunk 上限），取预测收益最大的那个。
 - **启发式模式**（未标定）：按 `L_cp* ∝ √(B·H·Lc / P)`（`P` = AIC 数）给出每分区 chunk 上限，
   并用「最长序列是否够长到摊掉 CP 固定开销」做门槛。**不做收益预测**（`predicted_gain`
   为 `None`），避免用未标定的数字做决策。
 
 深度定义按 NPU 重写：工作项 `(seq, head)` 分配到 AIC，`d = ceil(Nwork / AIC_NUM) × 单链时长`
 作代理，`R = Nwork`。
+
+候选枚举与系数表读取见 [`utils.py`](utils.py)。
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from pathlib import Path
 
-CHUNK_SIZE = 64
-_COEF_DIR = Path(__file__).resolve().parent / "coefs"
+from .utils import (
+    CHUNK_SIZE,
+    candidate_local_chunks,
+    heuristic_local_chunks,
+    load_coefs,
+    split_partitions,
+)
 
 
 @dataclass
@@ -48,31 +55,30 @@ class AutoCPAdvice:
     reason: str
 
 
-def _load_coefs(soc: str):
-    """读 `coefs/<soc>.csv`；缺省返回 None（回落启发式）。"""
-    path = _COEF_DIR / f"{soc}.csv"
-    if not path.is_file():
-        return None
-    coefs: dict[str, tuple[float, float, float]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) != 4:
-            continue
-        try:
-            coefs[parts[0]] = (float(parts[1]), float(parts[2]), float(parts[3]))
-        except ValueError:
-            continue
-    return coefs or None
-
-
 def _predict(coefs, name: str, num_work: int, aic_num: int, chain_us: float) -> float:
     """`t̂ = a·d + b·R + c`，`d = ceil(Nwork / AIC_NUM) × 单链时长`，`R = Nwork`。"""
     a, b, c = coefs[name]
     depth = math.ceil(num_work / max(1, aic_num)) * chain_us
     return a * depth + b * num_work + c
+
+
+def _times(coefs, num_chunks, heads: int, aic: int, num_partitions: int,
+           max_local_chunks: int, chunk_us: float):
+    """预测 `(不切段耗时, 切段耗时)`，单位 us。"""
+    num_seqs = len(num_chunks)
+    work_plain = num_seqs * heads
+    work_cp = num_partitions * heads
+    chain_plain = max(num_chunks) * chunk_us
+    chain_cp = max_local_chunks * chunk_us
+    # 卡内折叠第 j 段要折 j 行，链长取平均行数；共 (P-1) 次 merge 启动。
+    merge_chain = max(1, num_partitions // 2)
+    t_plain = (_predict(coefs, "fwd_h", work_plain, aic, chain_plain)
+               + _predict(coefs, "fwd_o", work_plain, aic, chain_plain))
+    t_cp = (_predict(coefs, "pre_process_fwd", work_cp, aic, chain_cp)
+            + _predict(coefs, "fwd_h", work_cp, aic, chain_cp)
+            + _predict(coefs, "fwd_o", work_cp, aic, chain_cp)
+            + (num_partitions - 1) * _predict(coefs, "merge", heads, aic, merge_chain))
+    return t_plain, t_cp
 
 
 def decide(num_chunks, num_v_heads: int, *, aic_num: int = 28, chunk_size: int = CHUNK_SIZE,
@@ -106,56 +112,55 @@ def decide(num_chunks, num_v_heads: int, *, aic_num: int = 28, chunk_size: int =
     heads = int(num_v_heads)
     aic = int(aic_num)
     num_seqs = len(chunks)
-    total_chunks = sum(chunks)
+    heuristic = heuristic_local_chunks(chunks, aic_num=aic, num_v_heads=heads)
 
-    # L_cp* ∝ √(B·H·Lc / P)，取 2 的幂并下限 4（保证多段流水）。
-    max_local_chunks = 2 ** round(math.log2(math.sqrt(heads * total_chunks / aic) * 3))
-    max_local_chunks = max(max_local_chunks, 4)
-
-    num_partitions = sum(-(-c // max_local_chunks) for c in chunks)
-    if num_partitions <= num_seqs:
-        return AutoCPAdvice(
-            use_cp=False, num_partitions=num_seqs, max_local_chunks=max_local_chunks,
-            predicted_gain=None, model="heuristic",
-            reason=f"切段后分区数 ({num_partitions}) 不超过序列数 ({num_seqs})，没有并行度收益。")
-
-    coefs = _load_coefs(soc)
+    coefs = load_coefs(soc)
     if coefs is None:
         # 未标定：只按「最长序列是否够长」做门槛，不给收益数字。
+        num_partitions = split_partitions(chunks, heuristic)
+        if num_partitions <= num_seqs:
+            return AutoCPAdvice(
+                use_cp=False, num_partitions=num_seqs, max_local_chunks=heuristic,
+                predicted_gain=None, model="heuristic",
+                reason=f"切段后分区数 ({num_partitions}) 不超过序列数 ({num_seqs})，没有并行度收益。")
         min_chunks = 16 if is_train else 128
         use_cp = max(chunks) >= min_chunks
         return AutoCPAdvice(
             use_cp=use_cp, num_partitions=num_partitions if use_cp else num_seqs,
-            max_local_chunks=max_local_chunks, predicted_gain=None, model="heuristic",
+            max_local_chunks=heuristic, predicted_gain=None, model="heuristic",
             reason=(f"未标定（缺 coefs/{soc}.csv）：最长序列 {max(chunks)} chunk "
                     f"{'达到' if use_cp else '未达到'}门槛 {min_chunks}"
                     f"（is_train={is_train}）。"))
 
-    # 标定模式：比较「不切段」与「切段」两条路径的预测耗时。
-    # 两条路径都跑 fwd_h + fwd_o；切段路径额外付 pre_process_fwd（一次，work = 分区数 × HV）
-    # 与卡内折叠的 (P-1) 次 merge（每次 work = HV、链长 = 折叠行数）。切段后主链链长变短、
-    # 工作项变多，这正是 CP 的并行度收益来源；merge 的 (P-1) 次启动开销则是它的主要代价。
-    work_plain = num_seqs * heads
-    work_cp = num_partitions * heads
-    chain_plain = max(chunks) * chunk_us
-    chain_cp = max_local_chunks * chunk_us
-    merge_chain = max(1, num_partitions // 2)
-    try:
-        t_plain = (_predict(coefs, "fwd_h", work_plain, aic, chain_plain)
-                   + _predict(coefs, "fwd_o", work_plain, aic, chain_plain))
-        t_cp = (_predict(coefs, "pre_process_fwd", work_cp, aic, chain_cp)
-                + _predict(coefs, "fwd_h", work_cp, aic, chain_cp)
-                + _predict(coefs, "fwd_o", work_cp, aic, chain_cp)
-                + (num_partitions - 1) * _predict(coefs, "merge", heads, aic, merge_chain))
-    except KeyError as exc:
-        raise ValueError(
-            f"decide: coefs/{soc}.csv 缺少 {exc.args[0]!r} 行；"
-            "需要 pre_process_fwd / merge / fwd_h / fwd_o 四组 (a, b, c)。") from exc
+    # 标定模式：枚举 wave 边界候选，取预测收益最大的那个。
+    best = None
+    tried = 0
+    for limit in candidate_local_chunks(chunks, aic_num=aic, num_v_heads=heads):
+        parts = split_partitions(chunks, limit)
+        if parts <= num_seqs:
+            continue
+        tried += 1
+        try:
+            t_plain, t_cp = _times(coefs, chunks, heads, aic, parts, limit, chunk_us)
+        except KeyError as exc:
+            raise ValueError(
+                f"decide: coefs/{soc}.csv 缺少 {exc.args[0]!r} 行；"
+                "需要 pre_process_fwd / merge / fwd_h / fwd_o 四组 (a, b, c)。") from exc
+        gain = (t_plain - t_cp) / t_plain if t_plain > 0 else -1.0
+        if best is None or gain > best[0]:
+            best = (gain, limit, parts, t_plain, t_cp)
 
-    gain = (t_plain - t_cp) / t_plain if t_plain > 0 else -1.0
+    if best is None:
+        return AutoCPAdvice(
+            use_cp=False, num_partitions=num_seqs, max_local_chunks=heuristic,
+            predicted_gain=None, model="calibrated",
+            reason="所有 wave 边界候选切出的分区数都不超过序列数，没有并行度收益。")
+
+    gain, limit, parts, t_plain, t_cp = best
     use_cp = gain > margin
     return AutoCPAdvice(
-        use_cp=use_cp, num_partitions=num_partitions if use_cp else num_seqs,
-        max_local_chunks=max_local_chunks, predicted_gain=gain, model="calibrated",
-        reason=(f"预测不切段 {t_plain:.1f} us vs 切段 {t_cp:.1f} us（相对收益 {gain:+.2%}，"
-                f"门槛 {margin:.0%}）。"))
+        use_cp=use_cp, num_partitions=parts if use_cp else num_seqs,
+        max_local_chunks=limit, predicted_gain=gain, model="calibrated",
+        reason=(f"枚举 {tried} 个 wave 边界候选，最优每分区 {limit} chunk（分区数 {parts}）："
+                f"预测不切段 {t_plain:.1f} us vs 切段 {t_cp:.1f} us"
+                f"（相对收益 {gain:+.2%}，门槛 {margin:.0%}）。"))
