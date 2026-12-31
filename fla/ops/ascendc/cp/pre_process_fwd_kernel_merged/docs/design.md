@@ -1,5 +1,7 @@
 # PreProcessFwdKernelMerged 设计
 
+方案设计规则版本：`V2`
+
 > 本算子只实现 **GDN（`g`）与 KDA（`gk`）** 两条路径；**DPLR 不支持**：`bg` / `v` 在接口上必须为空、
 > 非空直接拒绝（见 [`api.md`](api.md) §5）。本文档里出现的 `USE_BG` / `bg` / `v` 相关条目
 > （分核表、L1/L0 预算表、Stage 详设中的 DPLR 例外等）均属**历史设计记录**，不构成本版本的接口承诺。
@@ -1335,5 +1337,79 @@ GVA 只出现在 g-only 路径，DPLR 不支持、不进用例）。
 - 交付物：`docs/design.md`（本文）、`docs/api.md`、
   `tests/atk/pre_process_fwd_kernel_merged/`
   （ATK 单算子验收工程，含 CPU 标杆 `scripts/pre_process_fwd_kernel_merged_cpu.py`）。
+
+---
+
+## 6. D2：per-head `num_warmup_chunks`（接口扩展）
+
+本节只描述相对第 1–5 章的**差异**；接口契约以 [`api.md`](api.md) §2.4 为准，CPU 标杆为
+`tests/atk/pre_process_fwd_kernel_merged/scripts/pre_process_fwd_kernel_merged_cpu.py`。
+
+### 6.1 目标与范围
+
+- **目标**：让编排层用**单次连续调用**表达 decay-aware 截断，消除两笔开销——host 侧算 `K` 的
+  D2H 同步（M2 实测 0.195 ms）与截断窗口的压缩拼接。摘要算子本身可从 0.376 ms 降到 0.179 ms。
+- **范围**：GDN（`g`）与 KDA（`gk`）两条路径；`K` 按 `HV` 索引，GVA 同样适用；不改
+  `pre_process_bwd_kernel_merged` 与 `merge_fwd_bwd_kernel`。
+- **本轮不做**：不跳过 m 相位（mm3 `T1 = W_c @ bf16(m)`、mm4 `T2 = left^T @ bf16(T1)` 及其 flag
+  保持不变），截断 head 的 `m` 在 epilogue 置 0；是否条件化跳过 m 相位列为后续性能候选（§6.6）。
+
+### 6.2 任务映射与 `K` 的读取
+
+- 工作项仍是 `(n, hv, 列块)`（§2.1），`GetChunkInfo` 映射不变。
+- 每个工作项进入 `ProcessChain` 前读一次 `K = num_warmup_chunks[n * HV + hv]`（INT64，GM 标量读），
+  `NT = ceil((eos - bos) / BT)`，`K = clamp(K, 0, NT)`，`start = NT - K`。
+- **AIC 与 AIV 必须从同一 GM 位置读 `K` 并得到同一控制流**；`hasWarmup == 0` 时两侧都不读、
+  不改变任何控制流（与本扩展引入前逐位一致）。
+- colSplit / hybridS 不改变 `(n, hv)`：同一链的多个列块任务读到同一个 `K`，各自处理自己的列窗。
+
+### 6.3 Stage 影响
+
+| 场景 | chunk 循环 | `m` | epilogue |
+| --- | --- | --- | --- |
+| 缺省 / `K >= NT` | `[0, NT)`（不变） | 逐 chunk 累加（不变） | 写 `h`、`m`（不变） |
+| `0 < K < NT` | `[start, NT)` | 仍逐 chunk 累加（结果被丢弃） | 写 `h`；**`m` 写 0** |
+| `K == 0` | 不进入循环 | 不计算 | **`h` 与 `m` 均写 0** |
+
+- prologue 不变（`h = 0`、`m = I`）；截断只是不处理前 `start` 个 chunk，`h` 自然等价于
+  「从窗口起点零状态 rollout」。
+- 截断窗口起点 `bos + start * BT` 天然 chunk 对齐；`g` / `gk` 仍按 `tGlobal = bos + c * BT` 读取。
+- `K == 0` 时 AIV 在**任何 flag 置位/等待之前** early-exit，只做 `hm` 零写；AIC 整个任务跳过。
+
+### 6.4 同步影响
+
+- `0 < K <= NT`：每 chunk 的 flag/event 协议**完全不变**，只是迭代次数减少；两侧迭代范围一致，
+  不产生缺少对应方的等待或通知。
+- `K == 0`：两侧都在首个 flag 之前退出，不参与任何跨核同步；零写由 AIV 独立完成。
+- **风险点**：AIC/AIV 对 `K` 的读取与 clamp 必须逐位一致（同一 GM、同一索引、同一 clamp），
+  否则会出现一侧等待、另一侧不置 flag 的死锁。回归必须覆盖 `K=0` / 截断 / 全历史三档，
+  并在 `colSplit=1/2` 与 `hybridS>1` 下各跑一次。
+
+### 6.5 host tiling / op_api / 入口
+
+- def：新增 `Input("num_warmup_chunks")`，`OPTIONAL`、`INT64`、`ND`、**不带 `ValueDepend`**（host 不读值）。
+- op_api：`cuSeqlensOptional` 之后插入 `numWarmupChunksOptional`，作为第 9 个 `OP_INPUT` 传入 kernel。
+- tiling：新增 `hasWarmup`（0/1）；只校验 shape == `[nSeq, Hv]` 与 dtype == INT64，**不读值**；
+  不新增 TilingKey（`GATE_MODE` 仍是唯一位）。
+- kernel 入口：新增 `GM_ADDR num_warmup_chunks` 形参（按 def 顺序跟在 `cu_seqlens` 之后），写入 `ctx`。
+- Python：`_stable.py` wrapper、stable C++ 适配器与 `_aclnn_ctypes.py` 同步新增 keyword-only
+  `num_warmup_chunks=None`。
+
+### 6.6 性能候选（不在本轮）
+
+- 截断 head 条件化跳过 m 相位及其 flag：收益小于跳 chunk，风险高于收益，列为后续候选。
+
+### 6.7 回归范围
+
+- **缺省路径逐位回归**：不传 `num_warmup_chunks` 时覆盖现有全部精度 / 性能 / 确定性 / 内存用例。
+- 新增用例：per-head 混合 `K`、`K = 0`、`K = NT`（应与缺省逐位一致）、越界 clamp（负值 / `> NT`）、
+  GVA、KDA（`gk`）路径、`Nseq > 1`、`colSplit=1/2`、`hybridS>1`。
+
+### 6.8 风险与回退
+
+- **回退**：不传该输入即回到本扩展前行为；`hasWarmup=0` 时 kernel 不读 GM、不改控制流。
+- **风险**：AIC/AIV 控制流不一致导致死锁（§6.4）；`hm` 零写遗漏导致脏数据（`K=0` 与截断的 `m`）。
+- **数值**：截断本身是近似（丢弃窗口起点之前的状态贡献），精度由编排层的阈值 / 静态 `K` 策略决定，
+  算子只保证与 CPU 标杆一致。
 
 ---

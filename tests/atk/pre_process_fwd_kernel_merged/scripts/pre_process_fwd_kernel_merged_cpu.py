@@ -69,6 +69,7 @@ def pre_process_fwd_kernel_merged(
     u: Optional[torch.Tensor] = None,
     chunk_size: int = 64,
     cu_seqlens: Optional[Sequence[int]] = None,
+    num_warmup_chunks: Optional[torch.Tensor] = None,
     accum_dtype: torch.dtype = torch.float32,
     round_h_to_input_dtype: bool = True,
     round_v_new_to_input_dtype: bool = True,
@@ -78,6 +79,14 @@ def pre_process_fwd_kernel_merged(
 
     参数含义见模块文档。`u` 缺省等于 `v`(GDN/KDA 路径下两者是同一个张量);
     DPLR 路径(bg 存在)必须显式给出 `u`。
+
+    `num_warmup_chunks` 是可选的 per-head 截断输入（INT64，元素数 = HV；本参考实现只处理
+    单窗口，调用方按段传入 `num_warmup_chunks[i]`）：
+
+    * 缺省 / `K >= NT`：全历史，`m` 初值为 `I` 并逐 chunk 累加；
+    * `0 < K < NT`：只从第 `NT - K` 个 chunk 起零状态 rollout，**`m` 写 0**；
+    * `K == 0`：该 head 不计算，`h` 与 `m` 均写 0；
+    * 越界 `K` clamp 到 `[0, NT]`（与 kernel 一致，不报错）。
     """
 
     _check(k.dim() == 3, "k must be [T, HK, K]")
@@ -127,7 +136,23 @@ def pre_process_fwd_kernel_merged(
     m = torch.eye(K, dtype=dt, device=k.device).repeat(HV, 1, 1)
 
     n_chunks = -(-length // BT)
+
+    # per-head 截断：keep = 保留的 chunk 数（clamp 到 [0, NT]），start = 起始 chunk
+    masked = num_warmup_chunks is not None
+    if masked:
+        keep_in = num_warmup_chunks
+        if not torch.is_tensor(keep_in):
+            keep_in = torch.as_tensor(keep_in, dtype=torch.long)
+        keep_in = keep_in.reshape(-1).to(torch.long)
+        _check(keep_in.numel() == HV,
+               "num_warmup_chunks must hold HV entries (single-window reference)")
+        keep = keep_in.to(device=k.device).clamp(0, n_chunks)
+        start = n_chunks - keep          # 每个 head 的起始 chunk 索引
+        h_on = keep > 0                  # 该 head 是否计算 h
+        m_on = keep >= n_chunks          # 仅全历史 head 累加 m（截断与 K=0 的 m 置 0）
+
     for c in range(n_chunks):
+        h_prev, m_prev = h, m
         lo = bos + c * BT
         hi = min(bos + (c + 1) * BT, eos)
         idx = torch.arange(lo, hi, device=k.device)
@@ -181,6 +206,17 @@ def pre_process_fwd_kernel_merged(
         if round_affine_chain_to_float32:
             m = m.to(torch.float32).to(dt)
 
+        if masked:
+            act_h = (c >= start) & h_on
+            act_m = (c >= start) & m_on
+            h = torch.where(act_h[:, None, None], h, h_prev)
+            m = torch.where(act_m[:, None, None], m, m_prev)
+
+    if masked:
+        # K=0 的 head 整行写 0；截断 head 的 m 写 0（丢弃窗口起点之前的状态贡献）
+        h = torch.where(h_on[:, None, None], h, torch.zeros_like(h))
+        m = torch.where(m_on[:, None, None], m, torch.zeros_like(m))
+
     hm = torch.cat([h, m], dim=-1)
     return hm
 
@@ -203,5 +239,56 @@ def _self_test() -> None:
           f"|h|max={hm[:, :, :V].abs().max():.4e} |m|max={hm[:, :, V:].abs().max():.4e}")
 
 
+def _warmup_self_test() -> None:
+    """per-head 截断语义自检：与「单 head + 窗口切片」的独立路径逐位对齐。"""
+    gen = torch.Generator().manual_seed(1)
+    T, HK, HV, K, V, BT = 256, 2, 4, 128, 128, 64
+    k = torch.nn.functional.normalize(torch.randn(T, HK, K, generator=gen), dim=-1).bfloat16()
+    v = torch.randn(T, HV, V, generator=gen).bfloat16()
+    w = torch.randn(T, HV, K, generator=gen).bfloat16()
+    n = -(-T // BT)
+    g = (-0.013 / BT * (1 + torch.rand(T, HV, generator=gen) * 0.5))
+    g = g.view(n, BT, HV).cumsum(1).reshape(-1, HV)[:T].contiguous()
+    cu = [0, T]
+    NT = n
+
+    full = pre_process_fwd_kernel_merged(k, v, w, g=g, cu_seqlens=cu)
+
+    same = pre_process_fwd_kernel_merged(
+        k, v, w, g=g, cu_seqlens=cu,
+        num_warmup_chunks=torch.full((HV,), NT, dtype=torch.long))
+    assert torch.equal(same, full), "K=NT must match the full-history result bitwise"
+
+    neg = pre_process_fwd_kernel_merged(
+        k, v, w, g=g, cu_seqlens=cu,
+        num_warmup_chunks=torch.full((HV,), -3, dtype=torch.long))
+    assert torch.count_nonzero(neg) == 0, "K<=0 must produce zeros"
+
+    over = pre_process_fwd_kernel_merged(
+        k, v, w, g=g, cu_seqlens=cu,
+        num_warmup_chunks=torch.full((HV,), NT + 5, dtype=torch.long))
+    assert torch.equal(over, full), "K>NT must clamp to the full-history result"
+
+    keep = torch.tensor([1, 0, NT, 2], dtype=torch.long)
+    got = pre_process_fwd_kernel_merged(k, v, w, g=g, cu_seqlens=cu,
+                                        num_warmup_chunks=keep)
+    ratio = HV // HK
+    for hv in range(HV):
+        keep_h = int(keep[hv])
+        if keep_h == 0:
+            expected = torch.zeros(K, V + K, dtype=full.dtype)
+        else:
+            hk = hv // ratio
+            win_bos = (NT - keep_h) * BT  # 按 chunk 索引对齐的窗口起点
+            expected = pre_process_fwd_kernel_merged(
+                k[:, hk:hk + 1, :], v[:, hv:hv + 1, :], w[:, hv:hv + 1, :],
+                g=g[:, hv:hv + 1], cu_seqlens=[win_bos, T])[0].clone()
+            if keep_h < NT:
+                expected[:, V:] = 0
+        assert torch.equal(got[hv], expected), f"head {hv} mismatch (K={keep_h})"
+    print(f"warmup self test OK: K={keep.tolist()} vs single-head window reference")
+
+
 if __name__ == "__main__":
     _self_test()
+    _warmup_self_test()
