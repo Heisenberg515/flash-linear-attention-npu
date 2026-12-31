@@ -224,7 +224,9 @@ def cp_preprocess_inter_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
                     chunk_size=chunk)
 
     # ---- Stage 2：all-gather 末段 (h̃, M) 并折算本卡首段入口状态 ----
-    ag_hm, handle = gather_hm(hm[-1:], group=cp_context.group, comm=comm,
+    # 贡献是**单个** `[HV, K, V+K]` 行（不是 `[1, ...]`），gather 后才是
+    # `[world, HV, K, V+K]`，与 merge 的 `ag_hm` 布局一致。
+    ag_hm, handle = gather_hm(hm[-1], group=cp_context.group, comm=comm,
                               async_op=async_op)
     if handle is not None:
         handle.wait()
