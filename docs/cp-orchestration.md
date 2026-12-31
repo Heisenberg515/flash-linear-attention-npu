@@ -213,7 +213,7 @@ margin=0.05, soc="ascend950", chunk_us=1.0) -> AutoCPAdvice`
 
 | 模式 | 条件 | 行为 |
 | --- | --- | --- |
-| 标定 | 存在 `autocp/coefs/<soc>.csv` | 用 `t̂ = a·d + b·R + c` 预测「不切段」与「切段」两条路径，要求相对收益 > `margin`（默认 5%）才建议开 CP；950 已标定，见 §9.1 |
+| 标定 | 存在 `autocp/coefs/<soc>.csv` | 枚举 wave 边界候选 `max_local_chunks`（启发式值 ∪ 覆盖 `[4, 最长序列]` 的 2 的幂，见 [`autocp/utils.py`](../torch_custom/fla_npu/fla_npu/ops/cp/autocp/utils.py)），用 `t̂ = a·d + b·R + c` 逐个预测「不切段」与「切段」耗时，取收益最大的候选，要求相对收益 > `margin`（默认 5%）才建议开 CP；950 已标定，见 §9.1 |
 | 启发式 | 未标定 | 按 `L_cp* ∝ √(B·H·Lc / P)`（`P` = AIC 数）给每分区 chunk 上限，用「最长序列是否够长」做门槛；**不给收益数字**（`predicted_gain=None`），避免用未标定的数字做决策 |
 
 深度定义按 NPU 重写：工作项 `(seq, head)` 分配到 AIC，`d = ceil(Nwork / AIC_NUM) × 单链时长`
@@ -242,13 +242,18 @@ device 时间，两者对大 shape 接近。
 
 | shape | 决策 | 预测收益 | 实测（`cp_intra_verify`） |
 | --- | --- | --- | --- |
-| T=4096, HV=8, 单序列 | 不开 CP | −77.6% | P=4 **+15.8%**（CP 更慢） |
-| T=8192, HV=8, 单序列 | 不开 CP | −84.0% | P=4 **+12.0%**（CP 更慢） |
-| T=16384 / 8192 / 65536, HV=8~32 | 不开 CP | −44.1% / −73.8% / −64.5% | 未实测 |
+| T=4096, HV=8, 单序列 | 不开 CP | −45.2%（最优 local=32, parts=2） | P=4 **+17.4%**（CP 更慢） |
+| T=8192, HV=8, 单序列 | 不开 CP | −37.3%（最优 local=64, parts=2） | P=4 **+12.5%**（CP 更慢） |
+| T=65536, HV=8, 单序列 | 不开 CP | −7.6%（最优 local=128, parts=8） | 未实测 |
 
 在 `nseq ∈ {1,2,4,8} × HV ∈ {4,8,16,32,64} × chunks ∈ {16…1024}` 共 140 组 shape 上扫描，
-**标定后决策器对所有组合都建议不开 CP**（最接近开 CP 的是 T=65536/HV=8/单序列，预测 −16.4%）。
-方向与实测一致（全历史 CP 在当前 SoC 上确实净负），但幅度偏保守，原因与局限：
+**枚举候选后决策器对 3 组建议开 CP**：单序列、HV=4、`T >= 16384`（`chunks=256/512/1024`，
+最优 `local=64/128/256`、`parts=4`，预测 **+12.5% / +24.2% / +30.6%**）——这正是「工作项
+`nseq×HV=4` 喂不满 28 个 AIC、主链又长」的区间，切段把主链缩到 1/4 换工作项 ×4，是 CP 的
+经典收益区。其余 137 组仍建议不开 CP。作为对照，旧版单点启发式候选在 T=4096/HV=8 只给
+−77.6%（local=16、4 次 merge），枚举后同一 shape 为 −45.2%（local=32、1 次 merge）——
+枚举的价值是少付 merge 启动、保留主链并行。方向与实测一致（全历史 CP 在当前 SoC 上
+净负），但幅度偏保守，原因与局限：
 
 1. **`d = ceil(Nwork/AIC) × 链长` 低估了主链切段后的并行收益**：T=8192/HV=8 从 P=1 到 P=4，
    主链实测快约 5×，模型只给 1.55×。因此预测收益的绝对值偏悲观。
@@ -589,3 +594,39 @@ M ← M_p @ M            for p = 0 .. P-1
 
 - **mssanitizer**：需要 `--sanitizer` 重新编包，本轮编的是普通包。
 - **A2/A3**：OpDef 只登记 `ascend950`，A2/A3 上必须用 `fused=False` 的组合实现。
+
+## 19. 宿主机重启后的全量复跑（收口）
+
+M5-b 验收完成后宿主机发生一次重启，容器 `fla_npu_cp_dev` 退出（Exited 255）。仓库与 venv
+都在持久盘（`/home1`）上未受影响，`docker start` 恢复后确认 wheel 内 `aclnnAggregateHm`
+符号与 `npu_aggregate_hm` 冒烟均正常，随后**在恢复后的环境上复跑全量回归**，结论与 §17/§18
+完全一致：
+
+| 项 | 结果 |
+| --- | --- |
+| ATK `pre_process_fwd_kernel_merged` accuracy | 144/144 Pass |
+| ATK `pre_process_fwd_kernel_merged` determinism | 6/6 Pass |
+| ATK `pre_process_fwd_kernel_merged` performance | 4 例，无失败 |
+| ATK `pre_process_bwd_kernel_merged` accuracy | 正向 12/12 Pass；13 个负例仍是 §17 记录的 CPU 标杆口径既有问题（失败形态与次数不变） |
+| ATK `pre_process_bwd_kernel_merged` determinism | 5/5 Pass |
+| ATK `pre_process_bwd_kernel_merged` performance | 4 例，无失败 |
+| ATK `merge_fwd_bwd_kernel` accuracy | 1/1 Pass |
+| ATK `aggregate_hm` accuracy | **200/200 Pass** |
+| ATK `aggregate_hm` determinism | 6/6 Pass |
+| ATK `aggregate_hm` performance | 4 例，无失败 |
+| `stable_coverage.py --strict` | 全绿（40 算子 × 5 项全 True，含 `npu_aggregate_hm`） |
+| `examples/cp_intra_verify.py` | 8 组全过（rel ≤ 1.08e-03）；单序列全历史 P=4 比 P=1 慢 12.5%–20.7%，与决策器结论一致 |
+| `examples/cp_decay_verify.py` | static K=2/3/4/8 截断收益 −9.2% / −10.8% / −9.7% / −10.8%，与 §14.1 同向 |
+| `examples/cp_dual_verify.py` | 16 组全过；prep 比值 1.21×–2.03×（融合 `aggregate_hm` 占 dual 的 9%–23%） |
+| `examples/cp_bwd_verify.py` | 12 组全过（rel ~1e-03 量级） |
+
+本节同时收口两件事：
+
+- **Auto CP 决策器升级为「枚举 wave 边界候选」**（计划 §6 编排层清单最后一项）：候选生成、
+  切段计数与系数表读取移入 [`autocp/utils.py`](../torch_custom/fla_npu/fla_npu/ops/cp/autocp/utils.py)，
+  `decide` 在标定模式下枚举候选取收益最大者。§9.1 的 3 组正收益即来自枚举——旧版只评估
+  启发式单点值（T=4096/HV=8 给 −77.6%），枚举后同一 shape 为 −45.2%，价值在于少付 merge
+  启动、保留主链并行。
+- **环境注意事项**：在 `nohup` 等非交互 shell 里后台跑 ATK 时必须显式导出
+  `ATK_ENV` / `CANN_ENV` / `FLA_NPU_ENV`（登录 shell 的 PATH 不生效），否则
+  `run_test_cpu.sh` 在 `atk` 检查处直接退出。
