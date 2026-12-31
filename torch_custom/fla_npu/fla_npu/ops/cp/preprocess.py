@@ -22,7 +22,7 @@ from __future__ import annotations
 import torch
 
 from ..ascendc import npu_merge_fwd_bwd_kernel, npu_pre_process_fwd_kernel_merged
-from .comm import all_gather_into_tensor
+from .comm import all_gather_into_tensor, pack_hm
 from .context import CHUNK_SIZE, HEAD_DIM, CPContext
 from .decay import warmup_chunks as compute_warmup_chunks
 
@@ -65,21 +65,69 @@ def merge_states(ag_hm, num_ranks: int, rank: int, *, forward: bool = True,
     return out
 
 
-def correct_intra(hm, *, initial_state=None):
+def correct_intra(hm, *, initial_state=None, seq_map_r2c=None):
     """由各分区摘要折算出 per-partition 入口状态 `[P, HV, K, V]`（FP32）。
 
-    `hm` 会被就地修改：当 `initial_state` 非 None 时，第 0 行的 `h̃` 会被吸收
-    `M_0 @ initial_state`。若后续还要复用原始摘要，请先自行 clone。
+    Args:
+        hm: 各分区零状态摘要 `[P, HV, K, V+K]`；**会被就地修改**（见下）。
+        initial_state: 外部初始状态。`seq_map_r2c` 缺省时为 `[HV, K, V]`（或
+            `[1, HV, K, V]`）；给定时为 per-原始序列 `[R, HV, K, V]`，只有一行时广播到
+            每条序列。
+        seq_map_r2c: 每个原始序列的分区区间 `[start, end)`（成对展平）。None 表示整块
+            `hm` 属于同一条序列。
+
+    `hm` 会被就地修改：每条序列**首个分区**的 `h̃` 会被吸收 `M @ initial_state`。
+    若后续还要复用原始摘要，请先自行 clone。
     """
     num_partitions = hm.shape[0]
     num_v_heads = hm.shape[1]
+    if seq_map_r2c is None:
+        ranges = [(0, num_partitions)]
+    else:
+        ranges = [(int(seq_map_r2c[2 * i]), int(seq_map_r2c[2 * i + 1]))
+                  for i in range(len(seq_map_r2c) // 2)]
+    if initial_state is not None and initial_state.dim() == 3:
+        initial_state = initial_state.unsqueeze(0)
+
     states = hm.new_zeros((num_partitions, num_v_heads, HEAD_DIM, HEAD_DIM))
-    if initial_state is not None:
-        states[0].copy_(initial_state)
-        hm[0, :, :, :HEAD_DIM] += hm[0, :, :, HEAD_DIM:] @ states[0]
-    for j in range(1, num_partitions):
-        merge_states(hm[0:j + 1], j, j, out=states[j])
+    for i, (start, end) in enumerate(ranges):
+        if initial_state is not None:
+            states[start].copy_(initial_state[i if initial_state.shape[0] > 1 else 0])
+            hm[start, :, :, :HEAD_DIM] += hm[start, :, :, HEAD_DIM:] @ states[start]
+        for j in range(start + 1, end):
+            merge_states(hm[start:j + 1], j - start, j - start, out=states[j])
     return states
+
+
+def aggregate_hm(hm_rows):
+    """把同一条序列的若干分区摘要 `[P, HV, K, V+K]` 复合成卡级 `(h_card, M_card)`。
+
+    数学与 FlashQLA 的 `aggregate_card_state` 同口径（初值 `h = 0`、`M = I`）::
+
+        h ← M_p @ h + h̃_p
+        M ← M_p @ M          for p = 0 .. P-1
+
+    `M_p` 全零的行表示该分区被 decay-aware 截断（丢弃此前累积的状态），因此不需要额外的
+    fallback mask。
+
+    `h` 侧复用 `merge_fwd_bwd_kernel` 折叠前 `P-1` 行（`rank < ag_hm 行数` 的约束使得
+    折叠全部 `P` 行会越界），最后一步用一次 matmul 收尾；`M` 侧是 `P-1` 次 128×128 链式
+    matmul。全部在 FP32 下完成，不引入近似。
+
+    Returns:
+        `(h_card [HV, K, V], M_card [HV, K, K])`，FP32。
+    """
+    rows = hm_rows.shape[0]
+    if rows == 1:
+        return hm_rows[0, :, :, :HEAD_DIM].clone(), hm_rows[0, :, :, HEAD_DIM:].clone()
+
+    entering = merge_states(hm_rows, rows - 1, rows - 1)
+    h_card = hm_rows[-1, :, :, HEAD_DIM:] @ entering + hm_rows[-1, :, :, :HEAD_DIM]
+
+    m_card = hm_rows[0, :, :, HEAD_DIM:]
+    for p in range(1, rows):
+        m_card = hm_rows[p, :, :, HEAD_DIM:] @ m_card
+    return h_card, m_card
 
 
 def _partition_chunks(intra, index: int, chunk_size: int) -> int:
@@ -189,7 +237,8 @@ def cp_preprocess_inter_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
        （本地序列 `i > 0` 是本文档在本卡上开始，不需要跨卡折叠）。
 
     Args:
-        cp_context: `build_inter_context` 的返回值（`is_inter=True`）。
+        cp_context: `build_inter_context` 的返回值（`is_inter=True`）；`is_intra=True` 时
+            直接转交 `cp_preprocess_dual_fwd`。
         k / w / u / g / gk: 见 `prepare_hm`。
         initial_state: 外部初始状态 `[N_local, HV, K, V]` 或 `[HV, K, V]`；None 表示零状态。
         comm: 可注入的通信实现 `(tensor, group) -> (gathered, handle)`。
@@ -198,18 +247,14 @@ def cp_preprocess_inter_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
     Returns:
         `(states, cache, used_cp)`：`states [N_local, HV, K, V]` FP32，直接喂 `chunk_fwd_h`；
         `cache` 含本卡 `hm` 与 gather 后的 `ag_hm`。
-
-    Raises:
-        NotImplementedError: `cp_context` 同时开了卡内切段（inter+intra 需要卡级 `(h, M)`
-            聚合算子，当前未实现）。
     """
     if not cp_context.is_inter:
         raise ValueError("cp_preprocess_inter_fwd 需要 is_inter=True 的 context；"
                          "卡内 CP 请用 cp_preprocess_fwd。")
-    if cp_context.num_partitions != len(cp_context.cu_seqlens) - 1 or cp_context.seq_map_r2c:
-        raise NotImplementedError(
-            "inter+intra CP 需要卡级 (h, M) 聚合算子（aggregate_hm），当前未实现；"
-            "请只用纯跨卡（build_inter_context）或纯卡内（build_cp_context）。")
+    if cp_context.is_intra:
+        return cp_preprocess_dual_fwd(
+            cp_context, k, w, u, g, gk=gk, initial_state=initial_state,
+            comm=comm, async_op=async_op)
 
     cu = cp_context.cu_seqlens
     n_local = len(cu) - 1
@@ -251,3 +296,83 @@ def cp_preprocess_inter_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
 
     # ---- Stage 3：其余本地序列保持外部初始状态（它们在本卡上开始） ----
     return states, {"hm": hm, "ag_hm": ag_hm}, True
+
+
+# ---------------------------------------------------------------------------
+# Dual CP（跨卡 + 卡内同时开）
+# ---------------------------------------------------------------------------
+def cp_preprocess_dual_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
+                           initial_state=None, comm=None, async_op=False):
+    """Dual CP 前向预处理：产出本卡**各卡内分区**的入口状态。
+
+    分层校正（Stage A–F，前五步在本函数内，Stage F 是调用方的主计算）：
+
+    - **Stage A**：本卡按 `intra_cu_seqlens` 一次算出**所有**分区的零状态摘要。
+      Dual CP 不做 decay-aware 截断：卡级 `(h, M)` 会跨卡传播，截断误差会沿卡链累积，
+      因此全历史摘要。
+    - **Stage B**：把**末个本地序列**的各分区摘要聚合成卡级 `(h_card, M_card)`
+      （`aggregate_hm`）。只有末个本地序列可能跨到后面的卡，也只有它的卡级摘要会被
+      all-gather 出去。
+    - **Stage C**：all-gather 各卡的卡级 `(h̃, M)`。
+    - **Stage D**：把本卡首个本地序列的外部 `initial_state` 吸收进「该文档首卡」那一行，
+      再按 `pre_num_ranks` 拓扑折算出本卡首个本地序列的入口状态。
+    - **Stage E**：卡内校正——由各序列的入口状态 + 该序列各分区摘要，折算出 per-partition
+      入口状态。
+    - **Stage F**：`chunk_fwd_h` / `chunk_fwd_o` 用 `intra_cu_seqlens` 与 per-partition
+      入口状态完成主计算（调用方负责）。
+
+    Args:
+        cp_context: `build_dual_context` 的返回值（`is_inter=True` 且 `is_intra=True`）。
+        k / w / u / g / gk: 见 `prepare_hm`。
+        initial_state: 外部初始状态 `[N_local, HV, K, V]` 或 `[HV, K, V]`；None 表示零状态。
+        comm: 可注入的通信实现 `(tensor, group) -> (gathered, handle)`。
+        async_op: all-gather 是否异步（异步时本函数内部会 wait）。
+
+    Returns:
+        `(states, cache, used_cp)`：`states [P_total, HV, K, V]` FP32，直接喂 `chunk_fwd_h`；
+        `cache` 含本卡 `hm`、gather 后的 `ag_hm` 与卡级 `(h_card, M_card)`。
+    """
+    if not (cp_context.is_inter and cp_context.is_intra):
+        raise ValueError("cp_preprocess_dual_fwd 需要 is_inter=True 且 is_intra=True 的 context；"
+                         "纯跨卡用 cp_preprocess_inter_fwd，纯卡内用 cp_preprocess_fwd。")
+
+    intra = cp_context.intra_cu_seqlens
+    chunk = cp_context.chunk_size
+    num_v_heads = w.shape[1]
+
+    # ---- Stage A：本卡所有分区的零状态摘要（全历史） ----
+    hm = prepare_hm(k, w, u, g, gk=gk, cu_seqlens=intra, chunk_size=chunk)
+
+    # ---- Stage B：末个本地序列的卡级 (h, M) ----
+    last_start = int(cp_context.seq_map_r2c[-2])
+    last_end = int(cp_context.seq_map_r2c[-1])
+    h_card, m_card = aggregate_hm(hm[last_start:last_end])
+
+    # ---- Stage C：all-gather 卡级 (h̃, M) ----
+    ag_hm, handle = gather_hm(pack_hm(h_card, m_card), group=cp_context.group,
+                              comm=comm, async_op=async_op)
+    if handle is not None:
+        handle.wait()
+
+    # ---- Stage D：跨卡串行校正本卡首个本地序列的入口状态 ----
+    n_local = len(cp_context.cu_seqlens) - 1
+    if initial_state is not None and initial_state.dim() == 3:
+        initial_state = initial_state.unsqueeze(0)
+    card_h0 = (initial_state.to(torch.float32).clone()
+               if initial_state is not None
+               else hm.new_zeros((n_local, num_v_heads, HEAD_DIM, HEAD_DIM)))
+    if card_h0.shape[0] != n_local:
+        raise ValueError(
+            f"initial_state 的序列数 ({card_h0.shape[0]}) 与本卡本地序列数 ({n_local}) 不一致。")
+
+    pre = cp_context.pre_num_ranks
+    if pre > 0:
+        # 折算窗口：本卡之前、同属一个文档的 pre 张卡 + 本卡自己（merge 要求 rank < 行数，
+        # 末行不会被读取）。
+        rows = ag_hm[cp_context.rank - pre:cp_context.rank + 1].clone()
+        rows[0, :, :, :HEAD_DIM] += rows[0, :, :, HEAD_DIM:] @ card_h0[0]
+        merge_states(rows, pre, pre, out=card_h0[0])
+
+    # ---- Stage E：卡内校正，产出 per-partition 入口状态 ----
+    states = correct_intra(hm, initial_state=card_h0, seq_map_r2c=cp_context.seq_map_r2c)
+    return states, {"hm": hm, "ag_hm": ag_hm, "h_card": h_card, "m_card": m_card}, True

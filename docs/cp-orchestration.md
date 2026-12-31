@@ -1,4 +1,4 @@
-# CP 编排层接口契约与 M1 实测
+# CP 编排层接口契约与实测
 
 本文是 `fla_npu.ops.cp` 编排层的接口契约（唯一事实来源）与当前阶段实测结论。
 算子层契约见 [`cp-chain-contract.md`](cp-chain-contract.md)，M0 基线见
@@ -23,7 +23,8 @@
 | --- | --- | --- |
 | `prepare_hm` | `(k, w, u, g=None, *, gk=None, cu_seqlens, chunk_size=64)` | 调 `pre_process_fwd`，返回 `hm [Nseq, HV, K, V+K]` FP32（`h̃ = hm[..., :V]`、`M = hm[..., V:]`，`M` 初值为单位阵） |
 | `merge_states` | `(ag_hm, num_ranks, rank, *, forward=True, state_v_first=False, out=None)` | 调 `merge_fwd_bwd_kernel`，返回写入后的 `h [HV, K, V]`；`rank` 必须 `< S`（`S` 为 `ag_hm` 行数） |
-| `correct_intra` | `(hm, *, initial_state=None)` | 由各分区摘要折算 per-partition 入口状态 `[P, HV, K, V]` FP32 |
+| `correct_intra` | `(hm, *, initial_state=None, seq_map_r2c=None)` | 由各分区摘要折算 per-partition 入口状态 `[P, HV, K, V]` FP32；`seq_map_r2c` 给定时按原始序列分段折算（`initial_state` 为 per-序列 `[R, HV, K, V]`） |
+| `aggregate_hm` | `(hm_rows [P, HV, K, V+K]) -> (h_card, M_card)` | 把同一条序列的各分区摘要复合成卡级 `(h_card [HV,K,V], M_card [HV,K,K])`，见 §15.2 |
 | `canonical_chunk_indices` | `(cu_seqlens, chunk_size=64)` | 生成 canonical sequence-major chunk 索引 `[seq_id, local_chunk_id]` |
 | `chunk_end_decay` | `(g, bos, eos, chunk_size=64)` | 分区内每个 chunk 末 token 的 chunk-local 累积对数衰减 `[HV, n_chunks]` |
 | `warmup_chunks` | `(g, cu_seqlens, *, chunk_size=64, threshold=-10.0, max_chunks=None)` | 每个分区需保留的 warmup chunk 数（取各 head 最大值，保守） |
@@ -33,7 +34,11 @@
 | 接口 | 签名 | 语义 |
 | --- | --- | --- |
 | `build_cp_context` | `(cu_seqlens, num_v_heads, *, num_partitions=1, chunk_size=64) -> CPContext` | 卡内切段（chunk 对齐），返回上下文；`num_partitions <= 1` 时不切段且 `used_cp=False` |
+| `build_inter_context` | `(global_cu_seqlens, rank, world_size, *, group=None, num_v_heads=1, chunk_size=64) -> CPContext` | 跨卡（纯 inter）拓扑：contiguous partition 下的本卡分段与 `pre/post_num_ranks` |
+| `build_dual_context` | `(global_cu_seqlens, rank, world_size, *, group=None, num_v_heads=1, num_partitions=2, chunk_size=64) -> CPContext` | Dual CP：先按 rank 均分，再把本卡每条本地序列按 chunk 对齐切成至多 `num_partitions` 段 |
 | `cp_preprocess_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, decay_threshold=None, max_warmup_chunks=None, warmup_chunks=None) -> (initial_states, cache, used_cp)` | 一次产出 per-partition 入口状态；`cache["hm"]` 供反向复用，`cache["warmup_chunks"]` 记录实际保留的 chunk 数 |
+| `cp_preprocess_inter_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, comm=None, async_op=False)` | 纯跨卡三阶段；`is_intra=True` 时转交 `cp_preprocess_dual_fwd` |
+| `cp_preprocess_dual_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, comm=None, async_op=False)` | Dual CP 分层校正（Stage A–E），见 §15 |
 
 ### 2.3 `CPContext` 字段
 
@@ -44,9 +49,10 @@
 | `num_v_heads` | value head 数 `HV` |
 | `num_partitions` | 切段后的分区总数 |
 | `seq_map_r2c` | 每个原始序列对应的分区区间 `[start, end)` |
-| `ht_mask` | 该分区是否为其所属序列的最后一个分区（正向不需要它的摘要） |
+| `ht_mask` | 该分区是否为其所属序列的最后一个分区（纯卡内正向不需要它的摘要） |
 | `chunk_size` | chunk 长度，CP 三算子固定 64 |
 | `used_cp` | 是否实际切段 |
+| `is_inter` / `is_intra` | 跨卡 / 卡内是否开启；两者皆 True 即 Dual CP |
 
 ## 3. 数学语义
 
@@ -249,10 +255,12 @@ NV 的系数不可复用。** 当前未标定（无 `coefs/ascend950.csv`），�
 
 - CP 三算子固定 `K = V = 128`、`chunk_size = 64`、`B = 1`；DPLR 不支持。
 - `num_warmup_chunks` 的截断路径**只在 Ascend950（dav-3510）实现**；A2/A3 上 host tiling 显式
-  拒绝非空值。
-- inter+intra 需要卡级 `(h, M)` 聚合算子（M5），当前未实现。
+  拒绝非空值。因此 `cp_preprocess_inter_fwd`（Stage 1 用 `K = 0` 跳过非末段）与
+  `cp_preprocess_fwd` 的截断模式目前都要求 Ascend950。
+- Dual CP 的卡级 `(h, M)` 聚合目前是**组合实现**（`merge` + 链式 matmul，见 §15.2），
+  不是融合算子；融合算子 `aggregate_hm` 列为后续优化项。
 - 反向 CP 链路（`pre_process_bwd` + `merge(forward=false)`）尚未接入编排层（M6）。
-- 卡边界强制全历史规则（`force_inter_boundaries`）随 M5 的卡级聚合一起落地。
+- Dual CP 不做 decay-aware 截断：卡级 `(h, M)` 会跨卡传播，截断误差沿卡链累积。
 
 ## 14. 实测（Ascend950 / a5 档 wheel）
 
@@ -298,3 +306,85 @@ fwd_h + fwd_o，对照「不切段」基线）：
 
 **未覆盖**：真实 2 卡 / 4 卡 / 8 卡的通信路径（`torch.distributed.all_gather_into_tensor`）与
 zigzag 布局。前者需要申请第二张空闲卡；后者需要额外的重索引表，列为后续工作。
+
+## 15. Dual CP（M5，跨卡 + 卡内同时开）
+
+### 15.1 分层校正（Stage A–F）
+
+`build_dual_context` + `cp_preprocess_dual_fwd` 把跨卡与卡内两条链合成**一遍**摘要：
+
+| Stage | 内容 | 落点 |
+| --- | --- | --- |
+| A | 本卡按 `intra_cu_seqlens` 一次算出**所有**分区的零状态摘要（全历史，不截断） | `prepare_hm` |
+| B | 把**末个本地序列**的各分区摘要聚合成卡级 `(h_card, M_card)` | `aggregate_hm` |
+| C | all-gather 各卡的卡级 `(h̃, M)`（单行 `[HV, K, V+K]`） | `gather_hm` |
+| D | 把本卡首个本地序列的外部 `initial_state` 吸收进「该文档首卡」那一行，按 `pre_num_ranks` 折算 | `merge_states` |
+| E | 卡内校正：由各序列入口状态 + 该序列各分区摘要折算 per-partition 入口状态 | `correct_intra(seq_map_r2c=...)` |
+| F | `chunk_fwd_h` / `chunk_fwd_o` 用 `intra_cu_seqlens` + per-partition 入口状态做主计算 | 调用方 |
+
+只有**末个本地序列**需要卡级聚合：contiguous partition 下，能跨到后面卡片的只可能是本卡最后
+一条本地序列，因此也只有它的卡级 `(h, M)` 会被 all-gather 出去（与 FlashQLA
+`_inter_correct_fwd` 收集 `h_seq[-1:]` 同口径）。
+
+### 15.2 卡级 `(h, M)` 聚合的组合实现
+
+数学与 FlashQLA `aggregate_card_state` 同口径（初值 `h = 0`、`M = I`）：
+
+```text
+h ← M_p @ h + h̃_p
+M ← M_p @ M            for p = 0 .. P-1
+```
+
+`M_p` 全零的行即 decay-aware 截断行（丢弃此前累积状态），因此**不需要额外的 fallback mask**。
+
+当前实现不新增算子，全部用现有能力拼出：
+
+- `h` 侧：`merge_fwd_bwd_kernel` 折叠前 `P-1` 行得到末分区入口状态，再补一次 matmul
+  （`merge` 要求 `rank < ag_hm 行数`，折叠全部 `P` 行会越界）；
+- `M` 侧：`P-1` 次 `[HV, 128, 128]` FP32 链式 matmul。
+
+全程 FP32，不引入近似（仿射复合精确）。**融合算子 `aggregate_hm` 仍是后续优化项**：
+实测组合实现占 Dual CP 预处理耗时的 12%–23%（见 §15.3），融合后预期能省下其中的大部分，
+但对整链收益有限，因此先落功能、再按数据决定是否投入算子开发。
+
+### 15.3 实测（单卡 Ascend950PR，单进程多 rank 模拟，warmup 5 + 20 次取中位数）
+
+正确性（`examples/cp_dual_verify.py`，对照「不分卡、不切段」三段式基线，BF16）：
+
+| 配置 | 卡内分区/卡 | max_abs | rel |
+| --- | --- | --- | --- |
+| T=4096, HV=4, world=2, P=1 | 1 | 0.000000 | 0.000000 |
+| T=4096, HV=4, world=2, P=2 | 2 | 6.1e-05 | 5.8e-04 |
+| T=4096, HV=4, world=2, P=4 | 4 | 1.22e-04 | 1.16e-03 |
+| T=4096, HV=4, world=4, P=1 | 1 | 6.1e-05 | 5.8e-04 |
+| T=4096, HV=4, world=4, P=2 | 2 | 1.22e-04 | 1.16e-03 |
+| T=4096, HV=4, world=4, P=4 | 4 | 2.44e-04 | 2.33e-03 |
+| T=4096, HV=4, world=2, P=2, 双文档（第二文档跨卡） | 4 | 1.22e-04 | 1.16e-03 |
+| T=4096, HV=4, world=4, P=2, 双文档（第二文档跨卡） | 2 | 1.22e-04 | 1.16e-03 |
+
+16 组配置（含 `initial_state` 有/无）全部通过；误差与单卡、纯跨卡同量级（BF16 链式舍入），
+`world=2, P=1` 逐元素为 0（此时 Dual CP 退化成纯跨卡）。
+
+预处理耗时对照（末卡，`pre_num_ranks > 0`，跨卡折算真实发生）：
+
+| 配置 | Dual CP | 朴素两级（inter 一遍 + intra 一遍） | 比值 | 其中 `aggregate_hm` |
+| --- | --- | --- | --- | --- |
+| T=4096, HV=4, world=2, P=2 | 0.329 ms | 0.396 ms | 1.21× | 0.076 ms（23%） |
+| T=4096, HV=4, world=2, P=4 | 0.422 ms | 0.463 ms | 1.10× | 0.091 ms（21%） |
+| T=4096, HV=4, world=4, P=4 | 0.425 ms | 0.466 ms | 1.09× | 0.092 ms（22%） |
+| T=16384, HV=8, world=2, P=2 | 0.617 ms | 1.113 ms | 1.80× | 0.077 ms（12%） |
+| T=16384, HV=8, world=2, P=4 | 0.563 ms | 1.117 ms | 1.98× | 0.094 ms（17%） |
+| T=16384, HV=8, world=4, P=4 | 0.427 ms | 0.726 ms | 1.70× | 0.094 ms（22%） |
+
+要点：
+
+1. **Dual CP 始终快于朴素两级组合**（1.09×–1.98×），因为它只算**一遍** `pre_process_fwd`；
+   朴素两级要先按整段算卡级摘要、再按分区算一遍。收益随 T 增大而变大（序列越长，
+   两遍摘要的固定开销越被摊薄）。
+2. **没有达到论文的 4.52×**（8.617 ms → 1.907 ms）：论文口径与硬件、shape 都不同，
+   本表只对照「单遍 vs 两遍」的相对关系，不对标绝对值；小 shape（T=4096）下两遍摘要的
+   差距被 kernel 启动开销淹没，比值接近 1.1×。
+3. **小 shape 下 CP 仍是净负**：T=4096/HV=4 时单卡跑全窗口只要 0.36–0.41 ms，而单 rank 的
+   Dual CP 路径要 0.66–0.90 ms（CP 预处理约 0.33–0.43 ms 全是额外开销）。CP 的价值域仍然是
+   「大 T + 多卡」，是否开启交给 Auto CP 决策器（§9）。
+4. **真实多卡通信仍未验收**（只有 1 张空闲卡），跨卡部分依旧是注入 `comm` 的单进程模拟。

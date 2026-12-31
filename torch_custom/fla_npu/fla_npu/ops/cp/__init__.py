@@ -11,8 +11,9 @@ state。是否开启 CP、切成几段由调用方决定。
 - **跨卡 CP**（`build_inter_context` + `cp_preprocess_inter_fwd`）：全局窗口按 rank 均分，
   各卡算自己末段的零状态摘要并 all-gather，再按 `pre_num_ranks` 拓扑用 `merge` 折算出
   本卡首段的入口状态。通信实现可注入，`torch.distributed` 只在真正通信时 lazy import。
-
-inter+intra（跨卡 + 卡内同时开）需要卡级 `(h, M)` 聚合算子，**当前未实现**，调用会明确报错。
+- **Dual CP**（`build_dual_context` + `cp_preprocess_dual_fwd`）：跨卡与卡内同时开。
+  先把末个本地序列的各分区摘要聚合成卡级 `(h_card, M_card)`（`aggregate_hm`），
+  all-gather 后做跨卡校正，再回到卡内折算出 per-partition 入口状态。
 
 算子契约见 `docs/cp-chain-contract.md`，编排层接口契约见 `docs/cp-orchestration.md`。
 """
@@ -25,11 +26,14 @@ from .context import (
     HEAD_DIM,
     CPContext,
     build_cp_context,
+    build_dual_context,
     build_inter_context,
 )
 from .decay import chunk_end_decay, warmup_chunks
 from .preprocess import (
+    aggregate_hm,
     correct_intra,
+    cp_preprocess_dual_fwd,
     cp_preprocess_fwd,
     cp_preprocess_inter_fwd,
     gather_hm,
@@ -42,6 +46,7 @@ __all__ = [
     "HEAD_DIM",
     "CPContext",
     "build_cp_context",
+    "build_dual_context",
     "build_inter_context",
     "canonical_chunk_indices",
     "chunk_end_decay",
@@ -49,9 +54,11 @@ __all__ = [
     "prepare_hm",
     "gather_hm",
     "merge_states",
+    "aggregate_hm",
     "correct_intra",
     "cp_preprocess_fwd",
     "cp_preprocess_inter_fwd",
+    "cp_preprocess_dual_fwd",
     "all_gather_into_tensor",
     "pack_hm",
     "unpack_hm",

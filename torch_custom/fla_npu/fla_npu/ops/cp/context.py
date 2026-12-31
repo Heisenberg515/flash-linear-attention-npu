@@ -28,9 +28,10 @@ class CPContext:
         chunk_size: chunk 长度，CP 三算子固定 64。
         used_cp: 是否实际启用 CP（分区数 > 1 时为 True）。
 
-    跨卡字段（`build_inter_context` 产出，纯 inter 模式）：
-        is_inter: 是否跨卡 CP。`is_inter=True` 且 `is_intra=False` 为纯跨卡；
-            inter+intra 需要卡级 `(h, M)` 聚合算子，**当前未实现**。
+    跨卡字段（`build_inter_context` / `build_dual_context` 产出）：
+        is_inter: 是否跨卡 CP。
+        is_intra: 是否卡内切段。`is_inter=False, is_intra=True` 为纯卡内，
+            `is_inter=True, is_intra=False` 为纯跨卡，两者皆 True 为 Dual CP。
         group: 调用方传入的进程组；库内不创建、不持有、不销毁。
         rank: 本卡在 group 内的 rank。
         world_size: group 大小。
@@ -49,6 +50,7 @@ class CPContext:
     chunk_size: int = CHUNK_SIZE
     used_cp: bool = False
     is_inter: bool = False
+    is_intra: bool = False
     group: object | None = None
     rank: int = 0
     world_size: int = 1
@@ -74,6 +76,32 @@ def _split_segment(bos: int, eos: int, parts: int, chunk_size: int) -> list[int]
         cuts.append(min(pos, eos))
     cuts[-1] = eos
     return cuts
+
+
+def _split_all(cu: list[int], num_partitions: int, chunk_size: int):
+    """把每条序列各自按 chunk 对齐切成至多 `num_partitions` 段。
+
+    Returns:
+        `(intra_cu_seqlens, seq_map_r2c, ht_mask)`：`intra_cu_seqlens` 连续铺满 `[0, cu[-1]]`，
+        `seq_map_r2c` 是每条序列的分区区间 `[start, end)`（成对展平），
+        `ht_mask[i]` 表示分区 `i` 是其所属序列的最后一个分区。
+    """
+    intra: list[int] = [0]
+    seq_map_r2c: list[int] = []
+    ht_mask: list[bool] = []
+    for i in range(len(cu) - 1):
+        bos, eos = cu[i], cu[i + 1]
+        cuts = _split_segment(bos, eos, num_partitions, chunk_size)
+        start = len(intra) - 1
+        for j in range(len(cuts) - 1):
+            if cuts[j + 1] > cuts[j]:
+                intra.append(cuts[j + 1])
+                ht_mask.append(j == len(cuts) - 2)
+        if len(intra) - 1 == start:  # 空序列也占一个分区位，保持索引对齐
+            intra.append(eos)
+            ht_mask.append(True)
+        seq_map_r2c += [start, len(intra) - 1]
+    return intra, seq_map_r2c, ht_mask
 
 
 def build_cp_context(
@@ -111,21 +139,7 @@ def build_cp_context(
             f"build_cp_context: CP operators require chunk_size={CHUNK_SIZE}, "
             f"got {chunk_size}.")
 
-    intra: list[int] = [0]
-    seq_map_r2c: list[int] = []
-    ht_mask: list[bool] = []
-    for i in range(len(cu) - 1):
-        bos, eos = cu[i], cu[i + 1]
-        cuts = _split_segment(bos, eos, int(num_partitions), int(chunk_size))
-        start = len(intra) - 1
-        for j in range(len(cuts) - 1):
-            if cuts[j + 1] > cuts[j]:
-                intra.append(cuts[j + 1])
-                ht_mask.append(j == len(cuts) - 2)
-        if len(intra) - 1 == start:  # 空序列也占一个分区位，保持索引对齐
-            intra.append(eos)
-            ht_mask.append(True)
-        seq_map_r2c += [start, len(intra) - 1]
+    intra, seq_map_r2c, ht_mask = _split_all(cu, int(num_partitions), int(chunk_size))
 
     num_partitions_total = len(intra) - 1
     return CPContext(
@@ -137,6 +151,7 @@ def build_cp_context(
         ht_mask=ht_mask,
         chunk_size=int(chunk_size),
         used_cp=num_partitions_total > len(cu) - 1,
+        is_intra=True,
     )
 
 
@@ -230,11 +245,12 @@ def build_inter_context(
         intra_cu_seqlens=local,
         num_v_heads=int(num_v_heads),
         num_partitions=len(local) - 1,
-        seq_map_r2c=[],
-        ht_mask=[],
+        seq_map_r2c=list(range(len(local))),
+        ht_mask=[True] * (len(local) - 1),
         chunk_size=int(chunk_size),
         used_cp=True,
         is_inter=True,
+        is_intra=False,
         group=group,
         rank=r,
         world_size=world,
@@ -242,4 +258,58 @@ def build_inter_context(
         post_num_ranks=last_rank_of_last_seq - r,
         is_first_rank=(r == first_rank_of_first_seq),
         is_last_rank=(r == last_rank_of_last_seq),
+    )
+
+
+def build_dual_context(
+    global_cu_seqlens,
+    rank: int,
+    world_size: int,
+    *,
+    group=None,
+    num_v_heads: int = 1,
+    num_partitions: int = 2,
+    chunk_size: int = CHUNK_SIZE,
+) -> CPContext:
+    """构造 Dual CP（跨卡 + 卡内同时开）上下文。
+
+    先按 `build_inter_context` 的 contiguous partition 把全局窗口均分到各卡，再把本卡的
+    **每条本地序列**按 chunk 对齐切成至多 `num_partitions` 段。产出的
+    `intra_cu_seqlens` 连续铺满本卡窗口，可直接喂 `pre_process_fwd` 与主算子。
+
+    Args:
+        global_cu_seqlens: **全局**打包窗口分段（`[0, ..., total]`），各卡必须一致。
+        rank: 本卡在 group 内的 rank。
+        world_size: group 大小（>= 2）。
+        group: 调用方传入的进程组；库内不创建、不持有、不销毁。
+        num_v_heads: value head 数 `HV`。
+        num_partitions: 每条本地序列期望的卡内分区数；实际分区数不超过该序列的 chunk 数。
+        chunk_size: chunk 长度，CP 三算子固定 64。
+
+    Returns:
+        `CPContext`，`is_inter=True`、`is_intra=True`、`used_cp=True`。
+    """
+    inter = build_inter_context(
+        global_cu_seqlens, rank, world_size, group=group,
+        num_v_heads=num_v_heads, chunk_size=chunk_size)
+    intra, seq_map_r2c, ht_mask = _split_all(
+        inter.cu_seqlens, int(num_partitions), int(chunk_size))
+    return CPContext(
+        cu_seqlens=inter.cu_seqlens,
+        intra_cu_seqlens=intra,
+        num_v_heads=inter.num_v_heads,
+        num_partitions=len(intra) - 1,
+        seq_map_r2c=seq_map_r2c,
+        ht_mask=ht_mask,
+        chunk_size=inter.chunk_size,
+        used_cp=True,
+        is_inter=True,
+        is_intra=True,
+        group=group,
+        rank=inter.rank,
+        world_size=inter.world_size,
+        pre_num_ranks=inter.pre_num_ranks,
+        post_num_ranks=inter.post_num_ranks,
+        is_first_rank=inter.is_first_rank,
+        is_last_rank=inter.is_last_rank,
     )
