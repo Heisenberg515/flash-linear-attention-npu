@@ -145,3 +145,111 @@
 - 反向链路与前向缓存复用（M6）；截断模式下段尾分区摘要缺失，反向需要另行处理。
 - `pre_process_fwd` 的 per-head `num_warmup_chunks`（D2）：消除 host 同步并按 head 取 K。
 - 契约要求：`build_cp_context` 必须在 aclgraph capture 之外调用（决策结果缓存在 context）。
+
+---
+
+## 8. 跨卡 CP（M3，纯 inter）
+
+§7 列出的「跨卡拓扑 / all_gather / 边界校正」已落地为 `build_inter_context` +
+`cp_preprocess_inter_fwd`；`pre_process_fwd` 的 per-head `num_warmup_chunks`（D2）也已落地，
+因此 §6.3 第 4 条的「把 K 计算下沉到 kernel」已经满足——截断现在在 kernel 内完成，host 侧
+零拼接、零 D2H 同步。
+
+### 8.1 新增接口
+
+| 接口 | 签名 | 语义 |
+| --- | --- | --- |
+| `gather_hm` | `(hm, *, group=None, comm=None, async_op=False)` | all-gather 成 `ag_hm [world, HV, K, V+K]`；返回 `(ag_hm, handle)` |
+| `all_gather_into_tensor` | `(tensor, *, group=None, comm=None, async_op=False)` | 可注入的 all-gather；`comm` 给定时完全接管 |
+| `pack_hm` / `unpack_hm` | `(h, m)` / `(ag_hm, v_dim)` | `merge` 的 `ag_hm` 行布局打包 / 拆包 |
+| `build_inter_context` | `(global_cu_seqlens, rank, world_size, *, group=None, num_v_heads=1, chunk_size=64)` | contiguous partition 下本卡分段 + `pre/post_num_ranks` 拓扑 |
+| `cp_preprocess_inter_fwd` | `(cp_context, k, w, u, g=None, *, gk=None, initial_state=None, comm=None, async_op=False)` | 跨卡三阶段，返回 `(states, cache, used_cp)` |
+
+### 8.2 拓扑定义
+
+全局窗口按 token 均分（`part_len = total // world_size`，**要求整除，padding 是框架侧职责**），
+本卡持有 `[rank * part_len, (rank + 1) * part_len)`。本卡分段是把全局边界裁剪到本卡区间后
+去重得到的，因此本卡窗口可以横跨多个文档。
+
+| 字段 | 含义 |
+| --- | --- |
+| `pre_num_ranks` | 与本卡**首个本地序列**同属一个文档、且排在本卡之前的卡数 |
+| `post_num_ranks` | 与本卡**末个本地序列**同属一个文档、且排在本卡之后的卡数 |
+| `is_first_rank` / `is_last_rank` | 本卡是否为其首/末个本地序列所属文档的首/末卡 |
+
+### 8.3 三阶段
+
+1. **Stage 1**：本卡按 `cp_context.cu_seqlens` 算零状态摘要。只有**末个本地序列**需要完整 `M`
+   （它会被 all-gather 出去参与折叠），其余本地序列给 `K = 0`，算子整行跳过。
+2. **Stage 2**：all-gather 各卡末段 `(h̃, M)`。把本卡首段的外部 `initial_state` 吸收进
+   「该文档首卡」那一行（`h̃ += M @ initial_state`），再用 `merge`（`pre_or_post_num_ranks =
+   rank = pre_num_ranks`）折算 `pre_num_ranks` 行，得到本卡首段的入口状态。
+3. **Stage 3**：本卡各本地序列的入口状态 = `[折算结果] + initial_state[1:]`（本地序列 `i > 0`
+   是本文档在本卡上开始，不需要跨卡折叠）。
+
+数学关系与卡内一致，只是链跨越多张卡：`S_r = M_{r-1} @ S_{r-1} + h̃_{r-1}`。
+
+### 8.4 硬约束
+
+- `group` **必给**，库内不 `init`、不持有、不销毁（F1）；
+- `torch.distributed` **只在真正发起通信时** lazy import，不进 `import fla_npu` 的依赖面；
+- 通信实现可注入（`comm`），框架可整体替换；
+- **inter+intra（跨卡 + 卡内同时开）当前未实现**：需要卡级 `(h, M)` 聚合算子（M5），
+  调用会抛 `NotImplementedError`，不做静默降级。
+
+## 9. Auto CP 决策器（M4）
+
+`decide(num_chunks, num_v_heads, *, aic_num=28, chunk_size=64, is_train=False,
+margin=0.05, soc="ascend950", chunk_us=1.0) -> AutoCPAdvice`
+
+| 模式 | 条件 | 行为 |
+| --- | --- | --- |
+| 标定 | 存在 `autocp/coefs/<soc>.csv` | 用 `t̂ = a·d + b·R + c` 预测「不切段」与「切段」两条路径，要求相对收益 > `margin`（默认 5%）才建议开 CP |
+| 启发式 | 未标定 | 按 `L_cp* ∝ √(B·H·Lc / P)`（`P` = AIC 数）给每分区 chunk 上限，用「最长序列是否够长」做门槛；**不给收益数字**（`predicted_gain=None`），避免用未标定的数字做决策 |
+
+深度定义按 NPU 重写：工作项 `(seq, head)` 分配到 AIC，`d = ceil(Nwork / AIC_NUM) × 单链时长`
+作代理，`R = Nwork`；单链时长 ∝ 该链 chunk 数（切段后最长分区只有 `max_local_chunks` 个 chunk，
+这是 CP 的并行度收益来源；工作项数变多则是它的代价）。
+
+**系数必须在目标 SoC 上用 `msprof op` 采 `pre_process_fwd` / `merge` / `fwd_h` / `fwd_o` 拟合，
+NV 的系数不可复用。** 当前未标定（无 `coefs/ascend950.csv`），因此只走启发式。
+
+`AutoCPAdvice` 字段：`use_cp` / `num_partitions` / `max_local_chunks` / `predicted_gain` /
+`model` / `reason`。**最终决定权在框架（F6）**，`decide` 只给建议。
+
+## 10. 框架责任边界（F1–F7）
+
+| # | 职责 | 归属 | 库内提供 | 框架 / 适配层做 |
+| --- | --- | --- | --- | --- |
+| F1 | CP 进程组的建立与生命周期 | 框架 | 只接收 `group` | 从 `parallel_state` / mcore groups 取 |
+| F2 | 全局 token 切分 + padding | 框架 | 校验 `total % world_size == 0`，不满足则报错 | 切分与 padding |
+| F3 | 本地 token 的 layout 顺序 | 框架 | 声明契约（contiguous），**不重排** | 按契约喂入 |
+| F4 | state 跨 step 持有与复用 | 框架 | 当次调用读写 `initial_state` / `final_state` / `dht` | paged state pool / prefix cache / checkpoint |
+| F5 | stream 与图捕获 | 框架约定 + 库内开关 | 默认同步 all-gather + 当前 stream；提供 `async_op` / `comm` 注入 | 约定 CP 路径是否允许捕获；保证决策在捕获之外完成 |
+| F6 | 是否开 CP 的策略 | **共享** | `decide(...)` 给出建议与门槛 | 提供 batch 组成、序列长度、并行组合；**最终决定权在框架** |
+| F7 | 训练侧梯度分组与 `dht` | 框架 | 只消费 `dht` | CP 组与 reduce 分组 |
+
+仓内适配层见 [`integrations/`](../integrations/README.md)（不进 wheel、框架包 lazy import）。
+
+## 11. 图捕获（aclgraph）约束
+
+- `build_cp_context` / `build_inter_context` / `decide` **必须在捕获之外**完成（切段决策是 host
+  侧 Python 逻辑，捕获内会失败）。
+- 捕获内只允许走**已定型**的 CP 路径：切段结果缓存在 `CPContext` 里，`cp_preprocess_*` 本身只做
+  张量运算与一次 all-gather。
+- `num_warmup_chunks` 由 host 侧构造（`torch.tensor(...)` + H2D），同样应在捕获外完成；若框架需要
+  捕获内运行，请复用同一个张量而不是每步新建。
+
+## 12. 明确不承诺
+
+不建组、不管 group 生命周期；不做 padding、不重排 token；不持有跨 step 的 state；
+不做 stream 管理（只用当前 stream，`async_op` 由调用方决定何时 wait）；不替框架决定是否开 CP。
+
+## 13. 已知限制
+
+- CP 三算子固定 `K = V = 128`、`chunk_size = 64`、`B = 1`；DPLR 不支持。
+- `num_warmup_chunks` 的截断路径**只在 Ascend950（dav-3510）实现**；A2/A3 上 host tiling 显式
+  拒绝非空值。
+- inter+intra 需要卡级 `(h, M)` 聚合算子（M5），当前未实现。
+- 反向 CP 链路（`pre_process_bwd` + `merge(forward=false)`）尚未接入编排层（M6）。
+- 卡边界强制全历史规则（`force_inter_boundaries`）随 M5 的卡级聚合一起落地。

@@ -1,8 +1,9 @@
-"""CP 上下文与卡内切段。
+"""CP 上下文：卡内（intra-card）切段与跨卡（inter-card）拓扑。
 
-M1 只实现卡内（intra-card）切段：把本地打包窗口的每个序列按 chunk 对齐切成若干分区，
-分区边界同时作为 `pre_process_fwd`、主算子 `cu_seqlens` 与 canonical chunk 索引的分段依据。
-跨卡（inter-card）拓扑在后续里程碑补齐。
+- 卡内：把本地打包窗口的每个序列按 chunk 对齐切成若干分区，分区边界同时作为
+  `pre_process_fwd`、主算子 `cu_seqlens` 与 canonical chunk 索引的分段依据。
+- 跨卡：把全局打包窗口按 rank 均分（contiguous partition），导出本卡的分段与
+  `pre/post_num_ranks` 拓扑；由 `build_inter_context` 负责。
 """
 
 from __future__ import annotations
@@ -15,9 +16,9 @@ HEAD_DIM = 128
 
 @dataclass
 class CPContext:
-    """卡内 CP 的编排上下文。
+    """CP 编排上下文。
 
-    Attributes:
+    卡内字段（`build_cp_context` 产出）：
         cu_seqlens: 本地打包窗口的原始分段（`[0, ..., T]`，长度即 token 数）。
         intra_cu_seqlens: 卡内切段后的分段，供 `pre_process_fwd` 与主算子使用。
         num_v_heads: value head 数 `HV`。
@@ -26,6 +27,17 @@ class CPContext:
         ht_mask: 该分区是否为其所属序列的最后一个分区（正向不需要它的摘要）。
         chunk_size: chunk 长度，CP 三算子固定 64。
         used_cp: 是否实际启用 CP（分区数 > 1 时为 True）。
+
+    跨卡字段（`build_inter_context` 产出，纯 inter 模式）：
+        is_inter: 是否跨卡 CP。`is_inter=True` 且 `is_intra=False` 为纯跨卡；
+            inter+intra 需要卡级 `(h, M)` 聚合算子，**当前未实现**。
+        group: 调用方传入的进程组；库内不创建、不持有、不销毁。
+        rank: 本卡在 group 内的 rank。
+        world_size: group 大小。
+        pre_num_ranks: 与本卡**首个本地序列**同属一个文档、且排在本卡之前的卡数。
+        post_num_ranks: 与本卡**末个本地序列**同属一个文档、且排在本卡之后的卡数。
+        is_first_rank: 本卡是否为其首个本地序列所属文档的首卡。
+        is_last_rank: 本卡是否为其末个本地序列所属文档的末卡。
     """
 
     cu_seqlens: list[int]
@@ -36,6 +48,14 @@ class CPContext:
     ht_mask: list[bool] = field(default_factory=list)
     chunk_size: int = CHUNK_SIZE
     used_cp: bool = False
+    is_inter: bool = False
+    group: object | None = None
+    rank: int = 0
+    world_size: int = 1
+    pre_num_ranks: int = 0
+    post_num_ranks: int = 0
+    is_first_rank: bool = True
+    is_last_rank: bool = True
 
 
 def _split_segment(bos: int, eos: int, parts: int, chunk_size: int) -> list[int]:
@@ -117,4 +137,109 @@ def build_cp_context(
         ht_mask=ht_mask,
         chunk_size=int(chunk_size),
         used_cp=num_partitions_total > len(cu) - 1,
+    )
+
+
+def build_inter_context(
+    global_cu_seqlens,
+    rank: int,
+    world_size: int,
+    *,
+    group=None,
+    num_v_heads: int = 1,
+    chunk_size: int = CHUNK_SIZE,
+) -> CPContext:
+    """构造跨卡（纯 inter）CP 上下文：contiguous partition 下的本卡分段与 rank 拓扑。
+
+    全局打包窗口按 token 均分给 `world_size` 张卡（`part_len = total // world_size`），
+    本卡持有 `[rank * part_len, (rank + 1) * part_len)`。本卡窗口可能横跨多个文档，
+    因此 `cu_seqlens` 是**把全局边界裁剪到本卡区间后**得到的本地分段。
+
+    Args:
+        global_cu_seqlens: **全局**打包窗口分段（`[0, ..., total]`），各卡必须一致。
+        rank: 本卡在 group 内的 rank。
+        world_size: group 大小（>= 2）。
+        group: 调用方传入的进程组；库内不创建、不持有、不销毁。
+        num_v_heads: value head 数 `HV`。
+        chunk_size: chunk 长度，CP 三算子固定 64。
+
+    Returns:
+        `CPContext`，`is_inter=True`、`used_cp=True`；`cu_seqlens` 是本卡分段，
+        `pre_num_ranks` / `post_num_ranks` 给出跨卡折叠的窗口。
+
+    Raises:
+        ValueError: 分段非法、`world_size < 2`、`rank` 越界、全局 token 数不能被
+            `world_size` 整除（**padding 是框架侧职责，库内不做**）。
+    """
+    cu = [int(x) for x in global_cu_seqlens]
+    if len(cu) < 2:
+        raise ValueError("build_inter_context: global_cu_seqlens needs at least two entries.")
+    if cu[0] != 0:
+        raise ValueError(f"build_inter_context: global_cu_seqlens must start at 0, got {cu[0]}.")
+    if any(cu[i + 1] < cu[i] for i in range(len(cu) - 1)):
+        raise ValueError("build_inter_context: global_cu_seqlens must be non-decreasing.")
+    if int(num_v_heads) <= 0:
+        raise ValueError("build_inter_context: num_v_heads must be positive.")
+    if int(chunk_size) != CHUNK_SIZE:
+        raise ValueError(
+            f"build_inter_context: CP operators require chunk_size={CHUNK_SIZE}, "
+            f"got {chunk_size}.")
+
+    world = int(world_size)
+    r = int(rank)
+    if world < 2:
+        raise ValueError(f"build_inter_context: inter-card CP needs world_size >= 2, got {world}.")
+    if not 0 <= r < world:
+        raise ValueError(f"build_inter_context: rank must be in [0, {world}), got {r}.")
+
+    total = cu[-1]
+    if total % world != 0:
+        raise ValueError(
+            f"build_inter_context: 全局 token 数 ({total}) 必须能被 world_size ({world}) 整除；"
+            "padding 到 world_size 的整数倍是框架侧职责。")
+
+    part_len = total // world
+    rank_start = part_len * r
+    rank_end = rank_start + part_len
+
+    # 本卡窗口覆盖的全局序列区间：首个「结束位置 > rank_start」的序列，
+    # 到末个「起始位置 < rank_end」的序列。
+    ends = cu[1:]
+    starts = cu[:-1]
+    start_seq_idx = sum(1 for e in ends if e <= rank_start)
+    end_seq_idx = sum(1 for s in starts if s < rank_end)
+    if start_seq_idx > end_seq_idx:
+        raise ValueError(
+            f"build_inter_context: rank {r} 的窗口 [{rank_start}, {rank_end}) 不覆盖任何序列。")
+
+    local: list[int] = []
+    for x in cu[start_seq_idx:end_seq_idx + 1]:
+        y = min(max(x, rank_start), rank_end) - rank_start
+        if not local or local[-1] != y:
+            local.append(y)
+    if len(local) < 2:
+        local = [0, rank_end - rank_start]
+
+    first_seq_global_start = cu[start_seq_idx]
+    last_seq_global_end = cu[end_seq_idx]
+    first_rank_of_first_seq = first_seq_global_start // part_len
+    last_rank_of_last_seq = (last_seq_global_end - 1) // part_len
+
+    return CPContext(
+        cu_seqlens=local,
+        intra_cu_seqlens=local,
+        num_v_heads=int(num_v_heads),
+        num_partitions=len(local) - 1,
+        seq_map_r2c=[],
+        ht_mask=[],
+        chunk_size=int(chunk_size),
+        used_cp=True,
+        is_inter=True,
+        group=group,
+        rank=r,
+        world_size=world,
+        pre_num_ranks=r - first_rank_of_first_seq,
+        post_num_ranks=last_rank_of_last_seq - r,
+        is_first_rank=(r == first_rank_of_first_seq),
+        is_last_rank=(r == last_rank_of_last_seq),
     )

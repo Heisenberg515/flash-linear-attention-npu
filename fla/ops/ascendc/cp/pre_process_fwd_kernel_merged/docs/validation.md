@@ -105,7 +105,8 @@ D2 把它压到 **0.087 ms 且零额外同步**。
 - **多 SoC（未完成）**：截断路径**只在 arch35（Ascend950）实现**；A2/A3 上 tiling 对非空
   `num_warmup_chunks` 直接报错，不做静默降级。arch22 的 vector/cube 尚未实现——若要在 A2/A3
   交付，需要补 arch22 实现并单独上板（本轮无 A2 设备可验）。
-- **ATK 口径提醒**：本环境 ATK 26.9.8 的 `accuracy` 动作只给出 `cpu_cpu_golden` 的精度判定
-  （`npu_npu_dut_精度通过` 为空），**不能当作 DUT 验收证据**；D2 的 DUT 结论来自 §7 的直接上板对拍。
+- **ATK 口径已验证**：报告里 `npu_npu_dut_精度通过` 列为空只是展示口径，判定实际记在
+  `cpu_cpu_golden` 行。已用「故意把 DUT 输出乘 1.5」的注入实验确认：ATK 会报 `Failed`
+  （2/2 失败），即 **`accuracy` 动作确实在做 DUT vs golden 比对**，可作为验收证据。
 - **性能口径**：本次为 Python 侧 `torch.npu.synchronize()` 计时；如需与既有基线对比，改用
   `msprof op_summary` 的 `Task Duration(us)`。

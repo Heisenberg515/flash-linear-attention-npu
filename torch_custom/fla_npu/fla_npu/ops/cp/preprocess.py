@@ -12,9 +12,9 @@
 （`h ← He_0; h ← M_i @ h + He_i`）即可直接给出 `S_j`，无需新算子。
 
 decay-aware 截断（可选）：分区只保留最后 `K` 个 chunk 的窗口，并把该行 `M` 置 0，
-表示丢弃窗口起点之前的状态贡献；`K` 由 `warmup_chunks` 按衰减阈值给出。截断窗口之间
-存在空隙，而 `pre_process_fwd` 的 `cu_seqlens` 必须连续铺满（实测带空隙会算错），
-因此截断模式会把各分区保留的尾部窗口拼接成连续张量后一次调用。
+表示丢弃窗口起点之前的状态贡献；`K` 由 `warmup_chunks` 按衰减阈值给出。截断在
+`pre_process_fwd` 的 kernel 内完成（per-(段, value head) 的 `num_warmup_chunks`），
+host 侧不再拼接窗口，也没有算 `K` 的 D2H 同步。
 """
 
 from __future__ import annotations
@@ -22,11 +22,13 @@ from __future__ import annotations
 import torch
 
 from ..ascendc import npu_merge_fwd_bwd_kernel, npu_pre_process_fwd_kernel_merged
+from .comm import all_gather_into_tensor
 from .context import CHUNK_SIZE, HEAD_DIM, CPContext
 from .decay import warmup_chunks as compute_warmup_chunks
 
 
-def prepare_hm(k, w, u, g=None, *, gk=None, cu_seqlens, chunk_size: int = CHUNK_SIZE):
+def prepare_hm(k, w, u, g=None, *, gk=None, cu_seqlens, num_warmup_chunks=None,
+               chunk_size: int = CHUNK_SIZE):
     """调用 `pre_process_fwd` 生成各分区摘要。
 
     Args:
@@ -36,6 +38,9 @@ def prepare_hm(k, w, u, g=None, *, gk=None, cu_seqlens, chunk_size: int = CHUNK_
         g: base-2 的 chunk 内累积对数衰减 `[1, HV, T]`；与 `gk` 二选一。
         gk: KDA 的 gate `[1, HV, T, K]`；与 `g` 二选一。
         cu_seqlens: 分段边界（host list），必须连续铺满或为单个子区间。
+        num_warmup_chunks: 可选 device 张量 `[Nseq, HV]` INT64，per-(段, value head) 保留的
+            chunk 数 `K`：`K >= NT` 全历史；`0 < K < NT` 从第 `NT-K` 个 chunk 起零状态 rollout
+            且 `m` 写 0；`K == 0` 该 (段, head) 整行写 0。None = 全历史。
         chunk_size: chunk 长度，固定 64。
 
     Returns:
@@ -43,7 +48,7 @@ def prepare_hm(k, w, u, g=None, *, gk=None, cu_seqlens, chunk_size: int = CHUNK_
     """
     return npu_pre_process_fwd_kernel_merged(
         k, w, u, g, gk=gk, cu_seqlens=[int(x) for x in cu_seqlens],
-        chunk_size=chunk_size)
+        num_warmup_chunks=num_warmup_chunks, chunk_size=chunk_size)
 
 
 def merge_states(ag_hm, num_ranks: int, rank: int, *, forward: bool = True,
@@ -82,43 +87,26 @@ def _partition_chunks(intra, index: int, chunk_size: int) -> int:
     return (length + chunk_size - 1) // chunk_size
 
 
-def _prepare_truncated(k, w, u, g, intra, warmup, ht_mask, chunk_size: int):
-    """截断模式：把各分区保留的尾部窗口拼接成连续张量后一次调用。
+def _prepare_truncated(k, w, u, g, gk, intra, warmup, ht_mask, chunk_size: int):
+    """截断模式：一次连续调用，由算子按 per-(段, value head) 的 `K` 在 kernel 内截断。
 
-    `pre_process_fwd` 的 `cu_seqlens` 必须连续铺满（带空隙会算错），而截断窗口之间必然
-    有空隙，因此先把保留的 token 段拼接成一个连续窗口再调用；拼接只复制保留部分，代价远
-    小于逐分区多次调用的固定开销。截断行 `M` 置 0，段尾分区不计算。
+    D2 之前这里要把各分区保留的尾部窗口**拼接**成连续张量再调用（`pre_process_fwd` 的
+    `cu_seqlens` 必须连续铺满），且窗口起点按 token 算（`eos - keep * chunk_size`）——
+    分区长度不是 chunk 整数倍时与算子的 chunk 索引口径不一致。现在把 per-分区 `K` 展开成
+    `[Nseq, HV]` 的 device INT64 张量交给算子：截断、`m` 置零、整段跳过都在 kernel 内完成，
+    host 侧零拼接、零 D2H 同步。
+
+    段尾分区（`ht_mask`）给 `K = 0`：算子整行写 0，正向用不到（`merge` 不会读它）。
     """
     num_partitions = len(intra) - 1
-    hm = torch.zeros(num_partitions, g.shape[1], HEAD_DIM, 2 * HEAD_DIM,
-                     dtype=torch.float32, device=g.device)
-    rows = []
-    for j in range(num_partitions):
-        if ht_mask[j]:
-            continue  # 段尾分区的摘要正向用不到，保持 0（merge 不会读到它）
-        bos, eos = int(intra[j]), int(intra[j + 1])
-        keep = warmup[j]
-        rows.append((j, max(bos, eos - keep * chunk_size), eos,
-                     keep < _partition_chunks(intra, j, chunk_size)))
-    if not rows:
-        return hm
-
-    k_c = torch.cat([k[:, :, a:b, :] for _, a, b, _ in rows], dim=2)
-    w_c = torch.cat([w[:, :, a:b, :] for _, a, b, _ in rows], dim=2)
-    u_c = torch.cat([u[:, :, a:b, :] for _, a, b, _ in rows], dim=2)
-    g_c = torch.cat([g[:, :, a:b] for _, a, b, _ in rows], dim=2)
-    cu_c = [0]
-    for _, a, b, _ in rows:
-        cu_c.append(cu_c[-1] + (b - a))
-
-    packed = prepare_hm(k_c, w_c, u_c, g_c, cu_seqlens=cu_c, chunk_size=chunk_size)
-    for idx, (j, _a, _b, truncated) in enumerate(rows):
-        row = packed[idx]
-        if truncated:
-            v_dim = row.shape[-1] - row.shape[-2]
-            row[:, :, v_dim:] = 0  # 截断：丢弃窗口起点之前的状态贡献
-        hm[j].copy_(row)
-    return hm
+    num_v_heads = w.shape[1]
+    keep = [0 if ht_mask[j] else int(warmup[j]) for j in range(num_partitions)]
+    num_warmup_chunks = (torch.tensor(keep, dtype=torch.int64, device=w.device)
+                         .unsqueeze(1)
+                         .expand(num_partitions, num_v_heads)
+                         .contiguous())
+    return prepare_hm(k, w, u, g, gk=gk, cu_seqlens=intra,
+                      num_warmup_chunks=num_warmup_chunks, chunk_size=chunk_size)
 
 
 def cp_preprocess_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
@@ -161,10 +149,103 @@ def cp_preprocess_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
                 for j in range(cp_context.num_partitions) if not cp_context.ht_mask[j])
 
     if truncated:
-        hm = _prepare_truncated(k, w, u, g, intra, warmup_chunks,
+        hm = _prepare_truncated(k, w, u, g, gk, intra, warmup_chunks,
                                 cp_context.ht_mask, chunk)
     else:
         hm = prepare_hm(k, w, u, g, gk=gk, cu_seqlens=intra, chunk_size=chunk)
 
     states = correct_intra(hm, initial_state=initial_state)
     return states, {"hm": hm, "warmup_chunks": warmup_chunks}, cp_context.used_cp
+
+
+# ---------------------------------------------------------------------------
+# 跨卡（纯 inter）CP
+# ---------------------------------------------------------------------------
+def gather_hm(hm, *, group=None, comm=None, async_op=False):
+    """把本卡的 `hm` all-gather 成 `ag_hm [world, HV, K, V+K]`。
+
+    `comm` 可注入（见 `comm.all_gather_into_tensor`）；缺省走 `torch.distributed`，
+    且只在这里 lazy import。返回 `(ag_hm, handle)`，同步时 `handle is None`。
+    """
+    return all_gather_into_tensor(hm, group=group, comm=comm, async_op=async_op)
+
+
+def cp_preprocess_inter_fwd(cp_context: CPContext, k, w, u, g=None, *, gk=None,
+                            initial_state=None, comm=None, async_op=False):
+    """跨卡（纯 inter）CP 前向预处理：产出本卡各本地序列的入口状态。
+
+    数学关系与卡内一致，只是链跨越多张卡：卡 `r` 的入口状态
+    `S_r = M_{r-1} @ S_{r-1} + h̃_{r-1}`，其中 `(h̃_i, M_i)` 是卡 `i` **末个本地序列**的
+    零状态摘要，`S` 的起点是该文档的外部 `initial_state`。
+
+    三步：
+
+    1. **Stage 1**：本卡按 `cp_context.cu_seqlens` 算零状态摘要。只有**末个本地序列**需要
+       完整 `M`（它会被 all-gather 出去参与折叠），其余本地序列给 `K = 0`，算子整行跳过。
+    2. **Stage 2**：all-gather 各卡末段 `(h̃, M)`。把本卡首段的外部 `initial_state` 吸收进
+       「该文档首卡」那一行（`h̃ += M @ initial_state`），再用 `merge` 折算 `pre_num_ranks`
+       行，得到本卡首段的入口状态。
+    3. **Stage 3**：本卡各本地序列的入口状态 = `[折算结果] + initial_state[1:]`
+       （本地序列 `i > 0` 是本文档在本卡上开始，不需要跨卡折叠）。
+
+    Args:
+        cp_context: `build_inter_context` 的返回值（`is_inter=True`）。
+        k / w / u / g / gk: 见 `prepare_hm`。
+        initial_state: 外部初始状态 `[N_local, HV, K, V]` 或 `[HV, K, V]`；None 表示零状态。
+        comm: 可注入的通信实现 `(tensor, group) -> (gathered, handle)`。
+        async_op: all-gather 是否异步（异步时本函数内部会 wait）。
+
+    Returns:
+        `(states, cache, used_cp)`：`states [N_local, HV, K, V]` FP32，直接喂 `chunk_fwd_h`；
+        `cache` 含本卡 `hm` 与 gather 后的 `ag_hm`。
+
+    Raises:
+        NotImplementedError: `cp_context` 同时开了卡内切段（inter+intra 需要卡级 `(h, M)`
+            聚合算子，当前未实现）。
+    """
+    if not cp_context.is_inter:
+        raise ValueError("cp_preprocess_inter_fwd 需要 is_inter=True 的 context；"
+                         "卡内 CP 请用 cp_preprocess_fwd。")
+    if cp_context.num_partitions != len(cp_context.cu_seqlens) - 1 or cp_context.seq_map_r2c:
+        raise NotImplementedError(
+            "inter+intra CP 需要卡级 (h, M) 聚合算子（aggregate_hm），当前未实现；"
+            "请只用纯跨卡（build_inter_context）或纯卡内（build_cp_context）。")
+
+    cu = cp_context.cu_seqlens
+    n_local = len(cu) - 1
+    chunk = cp_context.chunk_size
+    num_v_heads = w.shape[1]
+
+    # ---- Stage 1：本卡零状态摘要，只有末个本地序列需要完整 M ----
+    nt_last = -(-(cu[-1] - cu[-2]) // chunk)
+    warm = torch.zeros((n_local, num_v_heads), dtype=torch.int64, device=w.device)
+    warm[-1, :] = nt_last
+    hm = prepare_hm(k, w, u, g, gk=gk, cu_seqlens=cu, num_warmup_chunks=warm,
+                    chunk_size=chunk)
+
+    # ---- Stage 2：all-gather 末段 (h̃, M) 并折算本卡首段入口状态 ----
+    ag_hm, handle = gather_hm(hm[-1:], group=cp_context.group, comm=comm,
+                              async_op=async_op)
+    if handle is not None:
+        handle.wait()
+
+    if initial_state is not None and initial_state.dim() == 3:
+        initial_state = initial_state.unsqueeze(0)
+    states = (initial_state.to(torch.float32).clone()
+              if initial_state is not None
+              else hm.new_zeros((n_local, num_v_heads, HEAD_DIM, HEAD_DIM)))
+    if states.shape[0] != n_local:
+        raise ValueError(
+            f"initial_state 的序列数 ({states.shape[0]}) 与本卡本地序列数 ({n_local}) 不一致。")
+
+    pre = cp_context.pre_num_ranks
+    if pre > 0:
+        # 折算窗口：本卡之前、同属一个文档的 pre 张卡 + 本卡自己（merge 要求 rank < 行数，
+        # 末行不会被读取）。
+        rows = ag_hm[cp_context.rank - pre:cp_context.rank + 1].clone()
+        # 把该文档的外部初始状态吸收进首卡那一行，后续折叠即从它出发。
+        rows[0, :, :, :HEAD_DIM] += rows[0, :, :, HEAD_DIM:] @ states[0]
+        merge_states(rows, pre, pre, out=states[0])
+
+    # ---- Stage 3：其余本地序列保持外部初始状态（它们在本卡上开始） ----
+    return states, {"hm": hm, "ag_hm": ag_hm}, True
