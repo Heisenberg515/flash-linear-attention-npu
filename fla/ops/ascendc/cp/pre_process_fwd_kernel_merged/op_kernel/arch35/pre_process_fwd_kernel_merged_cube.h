@@ -146,6 +146,7 @@ public:
 #endif
 
         cuGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(ctx_.cu));
+        warmGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(ctx_.warmup));
         // PPFM_AIC_DIRECT_INPUTS：满 chunk 时直接读输入张量里的 w/k（省掉 AIV 的 staging）
         wIn_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(ctx_.w));
         kIn_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(ctx_.k));
@@ -164,7 +165,16 @@ public:
             const int64_t eos = cuGm_.GetValue(n + 1);
             const int64_t len = eos - bos;
             const int64_t nt = (len + CV_BT - 1) / CV_BT;
-            for (int64_t c = 0; c < nt; ++c) {
+            // per-(段, value head) 截断：keep = 保留的 chunk 数（与 AIV 同源同 clamp）。
+            // keep == 0 ⇒ 整条链跳过：**必须在任何 flag 置位/等待之前**（含链尾 drain），
+            // AIV 侧同样整条链跳过 ⇒ 两边 flag 计数一致，不会死锁。
+            const int64_t keep = (t->hasWarmup != 0)
+                ? ClampWarmupChunks(warmGm_.GetValue(n * t->Hv + hv), nt) : nt;
+            if (keep == 0) {
+                continue;
+            }
+            const int64_t start = nt - keep;
+            for (int64_t c = start; c < nt; ++c) {
                 const int64_t leftLen = len - c * CV_BT;
                 const int64_t rows = (leftLen < CV_BT) ? leftLen : CV_BT;
                 ProcessChunk(c, hv, bos + c * CV_BT, rows);
@@ -816,6 +826,7 @@ private:
     GlobalTensor<float> kwF_;   // Kw = left^T @ W_c [K,K] fp32
 #endif
     GlobalTensor<int64_t> cuGm_;
+    GlobalTensor<int64_t> warmGm_;   // 可选 num_warmup_chunks：device INT64 [Nseq, Hv]
 #if PPFM_DIAG
     GlobalTensor<float> diagG_;      // 每核 4 KiB 诊断区（AIV epilogue 会搬到 hm）
 #endif

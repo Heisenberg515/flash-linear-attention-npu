@@ -28,6 +28,10 @@ extern "C" {
  *              传非空会被 host 直接拒绝（这一位仅为保持 ABI 参数顺序而保留）
  * vOptional : **必须传 nullptr**。同上：DPLR 专用；GDN/KDA 的取值来自 u
  * cuSeqlensOptional : required, host int 数组（严格递增，0 <= cu[0] < cu[-1] <= T）
+ * numWarmupChunksOptional : optional, device 张量 [Nseq, HV] INT64，per-(段, value head)
+ *              保留的 chunk 数 K：K >= NT 全历史；0 < K < NT 截断且 m 写 0；K == 0 该
+ *              (段, head) 整行写 0；越界由 kernel clamp。传 nullptr = 全历史（与该输入
+ *              引入前逐位一致）。host 只校 shape / dtype，不读值。
  * chunkSize : required（固定 64）
  * hmOut : required, [Nseq, HV, K, V+K] FP32（Nseq = len(cuSeqlens)-1）
  * workspaceSize : size of workspace(output).
@@ -43,6 +47,7 @@ aclnnStatus aclnnPreProcessFwdKernelMergedGetWorkspaceSize(
     const aclTensor *bgOptional,
     const aclTensor *vOptional,
     const aclIntArray *cuSeqlensOptional,
+    const aclTensor *numWarmupChunksOptional,
     int64_t chunkSize,
     const aclTensor *hmOut,
     uint64_t *workspaceSize,

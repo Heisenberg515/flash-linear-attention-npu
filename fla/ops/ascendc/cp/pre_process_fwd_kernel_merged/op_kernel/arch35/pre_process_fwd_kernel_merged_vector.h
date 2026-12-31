@@ -229,6 +229,7 @@ public:
         gGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ctx_.g));
         gkGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ctx_.gk));
         cuGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(ctx_.cu));
+        warmGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(ctx_.warmup));
         hmGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ctx_.hm));
 
         // AIV 子核在 MIX 下拿到的是 AIV 编号：换算回 AIC 编号（两个子核做同一份工作，
@@ -338,7 +339,12 @@ public:
             colBase_ = pos_.colBase;
             const int64_t bos = cuGm_.GetValue(n);
             const int64_t eos = cuGm_.GetValue(n + 1);
-            ProcessChain(n, hv, bos, eos - bos);
+            const int64_t len = eos - bos;
+            const int64_t nt = (len + CV_BT - 1) / CV_BT;
+            // per-(段, value head) 截断：keep = 保留的 chunk 数（与 AIC 同源同 clamp）。
+            const int64_t keep = (t->hasWarmup != 0)
+                ? ClampWarmupChunks(warmGm_.GetValue(n * t->Hv + hv), nt) : nt;
+            ProcessChain(n, hv, bos, len, keep);
         }
     }
 
@@ -417,10 +423,46 @@ private:
         PipeBarrier<PIPE_ALL>();
     }
 
-    __aicore__ inline void ProcessChain(int64_t n, int64_t hv, int64_t bos, int64_t len)
+    // K == 0：该 (段, head) 不计算，h/m 整行写 0。
+    // 只写本子核自己负责的行与列窗（与 epilogue 的行分配一致），**不碰任何跨核 flag**：
+    // AIC 侧同样整条链跳过 ⇒ 两边 flag 计数一致，不会死锁。
+    __aicore__ inline void WriteHmZero(int64_t n, int64_t hv)
+    {
+        const auto *t = ctx_.tiling;
+        const int64_t hmBase = ((n * t->Hv + hv) * CV_K) * (CV_V + CV_K);
+        Duplicate(row0F_, 0.0f, cb_);
+        PipeBarrier<PIPE_ALL>();
+#if PPFM_H_UB
+        for (int32_t r = subIdx_ * H_UB_ROWS; r < (subIdx_ + 1) * H_UB_ROWS; ++r) {
+            DataCopy(hmGm_[hmBase + r * (CV_V + CV_K) + colBase_], row0F_, cb_);
+            DataCopy(hmGm_[hmBase + r * (CV_V + CV_K) + CV_V + colBase_], row0F_, cb_);
+        }
+#else
+        for (int32_t r = subIdx_; r < CV_K; r += subNum_) {
+            DataCopy(hmGm_[hmBase + r * (CV_V + CV_K) + colBase_], row0F_, cb_);
+            DataCopy(hmGm_[hmBase + r * (CV_V + CV_K) + CV_V + colBase_], row0F_, cb_);
+        }
+#endif
+        PipeBarrier<PIPE_ALL>();   // 下一条链会覆盖 row0F_：等本轮 MTE3 读完
+    }
+
+    __aicore__ inline void ProcessChain(int64_t n, int64_t hv, int64_t bos, int64_t len, int64_t keep)
     {
         curN_ = n;
         const auto *t = ctx_.tiling;
+        const int64_t nt = (len + CV_BT - 1) / CV_BT;
+        // per-(段, value head) 截断：keep 已 clamp 到 [0, nt]，start = 起始 chunk。
+        if (keep == 0) {
+            // 整条链不计算：**不 prime / 不 set / 不 wait 任何跨核 flag**（AIC 侧同样整条链
+            // 跳过 ⇒ 两边 flag 计数一致），只把本子核负责的 h/m 行列窗写 0。
+            WriteHmZero(n, hv);
+            return;
+        }
+        const int64_t start = nt - keep;
+        // 截断 head 的 m 恒为 0：prologue 把 m 初值从单位阵改成 0 ⇒
+        // T1 = W_c @ 0 = 0、T2 = left^T @ 0 = 0、m = decay⊙0 - 0 = 0，
+        // 无需改 epilogue 与同步协议（本轮不跳过 m 相位的 mm3/mm4）。
+        const bool zeroM = (keep < nt);
         // ---- prologue：h = 0（950）----
         Duplicate(row0F_, 0.0f, cb_);
         Cast(row0Bf_, row0F_, RoundMode::CAST_RINT, cb_);
@@ -473,6 +515,9 @@ private:
             Abs(row0F_, row0F_, cb_);
             Mins(row0F_, row0F_, 1.0f, cb_);
             Sub(row0F_, row2F_, row0F_, cb_);
+            if (zeroM) {
+                Duplicate(row0F_, 0.0f, cb_);   // 截断 head：m 初值取 0（见 ProcessChain 开头）
+            }
             Muls(mUb_[(r - subIdx_ * H_UB_ROWS) * cb_], row0F_, 1.0f, cb_);
         }
         PipeBarrier<PIPE_ALL>();
@@ -492,6 +537,9 @@ private:
             Abs(row0F_, row0F_, cb_);
             Mins(row0F_, row0F_, 1.0f, cb_);
             Sub(row0F_, row2F_, row0F_, cb_);                    // 1 - min(|k-r|,1)
+            if (zeroM) {
+                Duplicate(row0F_, 0.0f, cb_);   // 截断 head：m 初值取 0（见 ProcessChain 开头）
+            }
             Cast(row0Bf_, row0F_, RoundMode::CAST_RINT, cb_);
             PipeBarrier<PIPE_ALL>();
             Muls(mUb_[(r - subIdx_ * H_UB_ROWS) * cb_], row0F_, 1.0f, cb_);   // 精确搬移
@@ -508,6 +556,9 @@ private:
             Abs(row0F_, row0F_, cb_);
             Mins(row0F_, row0F_, 1.0f, cb_);
             Sub(row0F_, row2F_, row0F_, cb_);                    // 1 - min(|k-r|,1)
+            if (zeroM) {
+                Duplicate(row0F_, 0.0f, cb_);   // 截断 head：m 初值取 0（见 ProcessChain 开头）
+            }
             Cast(row0Bf_, row0F_, RoundMode::CAST_RINT, cb_);
             PipeBarrier<PIPE_ALL>();
             DataCopy(mF32_[r * cb_], row0F_, cb_);
@@ -527,8 +578,7 @@ private:
         DataCopy(t1F_, scrF_, static_cast<uint32_t>(CV_BT * CV_K));
         PipeBarrier<PIPE_ALL>();
 #endif
-        const int64_t nt = (len + CV_BT - 1) / CV_BT;
-        // 先独立做 chunk 0 的 staging；循环内把 staging(c+1) 提到
+        // 先独立做 chunk `start` 的 staging；循环内把 staging(c+1) 提到
         // 「等 dH/T2(c)」之前 ⇒ staging 与 AIC 的 mm2/mm4(c) 重叠（原来 AIV 在这里纯等）
 #if PPFM_DH_CV
         // /首 credit：dH 与 T2 的槽各先归还一次，否则 AIC 第一次 CV 写入会死等。
@@ -540,15 +590,21 @@ private:
         CrossCoreSetFlag<0x4, PIPE_V>(static_cast<uint16_t>(kFlagT2Free));
 #endif
 #endif
-        StageChunk(n, hv, bos, (len < CV_BT) ? len : CV_BT, 0);
-        for (int64_t c = 0; c < nt; ++c) {
+        {
+            // 截断（start > 0）时从第 start 个 chunk 起零状态 rollout；start == 0 时与原实现
+            // 逐字节相同（rows0 = min(len, CV_BT)、slot = 0）。
+            const int64_t left0 = len - start * CV_BT;
+            const int64_t rows0 = (left0 < CV_BT) ? left0 : CV_BT;
+            StageChunk(n, hv, bos + start * CV_BT, rows0, static_cast<int32_t>(start & 1));
+        }
+        for (int64_t c = start; c < nt; ++c) {
 #if PPFM_DIAG
             curChunk_ = c;
 #endif
             const int64_t t0 = bos + c * CV_BT;
             const int64_t left = len - c * CV_BT;
             const int64_t rows = (left < CV_BT) ? left : CV_BT;
-            if (c > 0) {
+            if (c > start) {
                 // dH/T2(c-1) 已在上一轮末尾等到；decayPrevF_ 此时是 decay(c-1)
                 ApplyStateUpdates(true, c - 1);
             }
@@ -1386,6 +1442,7 @@ private:
     GlobalTensor<float> gGm_;
     GlobalTensor<float> gkGm_;
     GlobalTensor<int64_t> cuGm_;
+    GlobalTensor<int64_t> warmGm_;   // 可选 num_warmup_chunks：device INT64 [Nseq, Hv]
     GlobalTensor<float> hmGm_;
     GlobalTensor<float> hF32_;
     GlobalTensor<float> mF32_;

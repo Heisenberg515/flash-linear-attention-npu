@@ -13,6 +13,7 @@
 
 #include "pre_process_fwd_kernel_merged_tiling.h"
 #include "op_common/log/log.h"
+#include "graph/utils/type_utils.h"   // ge::TypeUtils::DataTypeToSerialString
 #include <string>
 
 // 注意：调用方 op_host/*_tiling.cpp 本身已在 namespace optiling 内 ⇒ 本头**不再**包 namespace，
@@ -141,6 +142,39 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
 
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const int64_t aicNum = static_cast<int64_t>(ascendcPlatform.GetCoreNumAic());
+
+    // ---- num_warmup_chunks：可选的 per-(段, value head) 截断输入 ----
+    // device 张量 [Nseq, Hv] INT64；**只校 shape / dtype，不读值**——读值会引入 D2H 同步，
+    // 抵消该输入存在的意义（M2 实测：host 算 K 的 D2H 同步 0.195 ms 吃掉了截断省下的时间）。
+    // 越界值（<0 / >NT）由 kernel clamp 到 [0, NT]，host 不报错。
+    int64_t hasWarmup = 0;
+    auto warmupTensor = context->GetOptionalInputTensor(INPUT_WARMUP_IDX);
+    if (warmupTensor != nullptr) {
+        const gert::Shape warmShape = warmupTensor->GetStorageShape();
+        if (warmShape.GetDimNum() != 2 || warmShape.GetDim(0) != nSeq || warmShape.GetDim(1) != Hv) {
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(context->GetNodeName(), "num_warmup_chunks",
+                std::to_string(warmShape.GetDimNum()) + "D:" + std::to_string(warmShape.GetDimNum() == 2 ? warmShape.GetDim(0) : -1) + "," +
+                    std::to_string(warmShape.GetDimNum() == 2 ? warmShape.GetDim(1) : -1),
+                "num_warmup_chunks must be rank 2 [Nseq,Hv] = [" + std::to_string(nSeq) + "," +
+                    std::to_string(Hv) + "]");
+            return ge::GRAPH_FAILED;
+        }
+        if (warmupTensor->GetDataType() != ge::DT_INT64) {
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(context->GetNodeName(), "num_warmup_chunks",
+                ge::TypeUtils::DataTypeToSerialString(warmupTensor->GetDataType()),
+                "num_warmup_chunks must be INT64");
+            return ge::GRAPH_FAILED;
+        }
+        // 截断路径只在 arch35（A5 / Ascend950）实现；A2/A3 显式拒绝，
+        // 避免静默按全历史算（那会给出"看起来对但语义错"的结果）。
+        if (ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_3510) {
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context->GetNodeName(), "num_warmup_chunks",
+                "per-head truncation is implemented on Ascend950 (dav-3510) only; "
+                "pass nullptr on A2/A3");
+            return ge::GRAPH_FAILED;
+        }
+        hasWarmup = 1;
+    }
     // ---- P5 列块切分：把"链"按列切成 colSplit 份（h 切 V 列、m 切 K 列，两侧独立） ----
     // 实测（950，msprof op Task Duration）：
     //   * Nwork=8 / aic=28：切 2 份仍是 1 波，16 个核干活 ⇒ 783 → 653 µs（−16.7%）✅
@@ -233,6 +267,7 @@ inline ge::graphStatus PreProcessFwdTilingProcessor(gert::TilingContext *context
     tiling->colSplit = colSplit;
     tiling->hybridS = hybridS;
     tiling->hybridBase = hybridBase;
+    tiling->hasWarmup = hasWarmup;
 
     if (context->GetRawTilingData() == nullptr ||
                     context->GetRawTilingData()->GetCapacity() <

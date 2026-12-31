@@ -155,6 +155,24 @@ def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: boo
     if not cu:
         cu = [0, T]
 
+    # num_warmup_chunks：per-(段, value head) 保留的 chunk 数 K。与 cu_seqlens 同一约定
+    # （list 走逗号分隔的 string 通道下发），按行主序展平为 Nseq × HV 个整数；
+    # 空串 / 缺省 = 不给该输入（kernel 走全历史，与该输入引入前逐位一致）。
+    warm_raw = spec.get("num_warmup_chunks")
+    warm: torch.Tensor | None = None
+    if warm_raw is not None and not (isinstance(warm_raw, str) and not warm_raw.strip()):
+        if isinstance(warm_raw, str):
+            flat = [int(token) for token in warm_raw.replace(" ", "").split(",") if token]
+        else:
+            flat = [int(x) for x in warm_raw]
+        nseq = len(cu) - 1
+        if len(flat) != nseq * HV:
+            raise ValueError(
+                f"num_warmup_chunks 需要 Nseq*HV={nseq}*{HV}={nseq * HV} 个整数，"
+                f"实际给了 {len(flat)} 个（cu_seqlens={cu}）"
+            )
+        warm = torch.tensor(flat, dtype=torch.int64).reshape(nseq, HV)
+
     # 门控 dtype 由 gate_dtype 决定，**不能**跟着输入 dtype / high_precision 一起降位：
     # `calc` 既当"参考计算精度"又当"输入 dtype"，此前 gate_dtype=fp32 的用例会被
     # `.to(calc)` 再降成 bf16，于是 DUT 永远拿不到 fp32 门控——"fp32 gate" 那一档
@@ -190,6 +208,7 @@ def build_inputs(spec: dict[str, Any], device: torch.device, high_precision: boo
         "w": w.to(calc),
         "u": u.to(calc),
         "cu_seqlens": [int(x) for x in cu],
+        "num_warmup_chunks": warm,
         "chunk_size": chunk_size,
         "gate_kind": gate_kind,
     }
@@ -223,6 +242,7 @@ def _reference_hm(inputs: dict[str, Any], *, high_precision: bool) -> torch.Tens
     ref = _load_reference()
     cu = [int(x) for x in inputs["cu_seqlens"]]
     chunk_size = int(inputs["chunk_size"])
+    warm = inputs.get("num_warmup_chunks")
 
     # 契约版（同精度对照）与高精度真值：只有 accum_dtype 与三个舍入开关不同。
     if high_precision:
@@ -240,6 +260,8 @@ def _reference_hm(inputs: dict[str, Any], *, high_precision: bool) -> torch.Tens
                 g=inputs["g"], gk=inputs["gk"], bg=None, u=inputs["u"],
                 chunk_size=chunk_size,
                 cu_seqlens=[cu[i], cu[i + 1]],
+                # 标杆是单窗口实现：按段取 num_warmup_chunks 的第 i 行（HV 个元素）
+                num_warmup_chunks=(None if warm is None else warm[i]),
                 accum_dtype=accum_dtype,
                 round_h_to_input_dtype=round_h,
                 round_v_new_to_input_dtype=round_vnew,
@@ -338,6 +360,7 @@ def run_npu(spec: dict[str, Any], input_data: InputDataset):
         gk=(None if inputs["gk"] is None else _to_bnsd(inputs["gk"])),
         bg=None,
         cu_seqlens=list(inputs["cu_seqlens"]),
+        num_warmup_chunks=inputs["num_warmup_chunks"],
         chunk_size=int(inputs["chunk_size"]),
     )
 

@@ -68,6 +68,10 @@ struct PreProcessFwdKernelMergedTilingData {
     // hybridS <= 1 表示关闭（走原有 colSplit 路径）。
     int64_t hybridS;
     int64_t hybridBase;
+    // num_warmup_chunks（可选输入）是否给出：0 = 未给（kernel 走全历史，行为与该输入
+    // 引入前逐位一致）；1 = 已给，kernel 按 [Nseq, Hv] 的 per-(段, value head) 值截断。
+    // host 只校 shape / dtype，**不读值**：读值会引入 D2H 同步，抵消该输入的意义。
+    int64_t hasWarmup;
 };
 
 // v1 每个工作项（AIC/AIV 对）在 user workspace 里的分段布局（单位：float 元素）。

@@ -52,6 +52,7 @@ struct PreProcessFwdKernelMergedParams {
     const aclTensor *bg = nullptr;
     const aclTensor *v = nullptr;
     const aclIntArray *cuSeqlensOptional = nullptr;
+    const aclTensor *numWarmupChunksOptional = nullptr;
     int64_t chunkSize = PPFM_CHUNK;
     const aclTensor *hmOut = nullptr;
 };
@@ -123,6 +124,14 @@ static aclnnStatus CheckDtype(PreProcessFwdKernelMergedParams params)
     if (!(params.hmOut->GetDataType() == DataType::DT_FLOAT)) {
         OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "hm",
             ge::TypeUtils::DataTypeToSerialString(params.hmOut->GetDataType()), "hm must be FP32");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    // num_warmup_chunks 可选：给了就必须是 INT64（值不读，越界由 kernel clamp）
+    if (params.numWarmupChunksOptional != nullptr &&
+        !(params.numWarmupChunksOptional->GetDataType() == DataType::DT_INT64)) {
+        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(OP_NAME, "num_warmup_chunks",
+            ge::TypeUtils::DataTypeToSerialString(params.numWarmupChunksOptional->GetDataType()),
+            "num_warmup_chunks must be INT64");
         return ACLNN_ERR_PARAM_INVALID;
     }
     return ACLNN_SUCCESS;
@@ -210,6 +219,22 @@ static aclnnStatus CheckShape(PreProcessFwdKernelMergedParams params)
         return ACLNN_ERR_PARAM_INVALID;
     }
 
+    // num_warmup_chunks：device 张量 [Nseq, HV]。只校 shape，**不读值**（读值会引入
+    // D2H 同步，抵消该输入的意义）；越界值由 kernel clamp 到 [0, NT]。
+    if (params.numWarmupChunksOptional != nullptr) {
+        const auto warmShape = params.numWarmupChunksOptional->GetViewShape();
+        if (!(warmShape.GetDimNum() == 2 && warmShape.GetDim(0) == Nseq && warmShape.GetDim(1) == HV)) {
+            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(OP_NAME, "num_warmup_chunks",
+                std::to_string(warmShape.GetDimNum()) + "D," +
+                    (warmShape.GetDimNum() == 2
+                        ? std::to_string(warmShape.GetDim(0)) + "," + std::to_string(warmShape.GetDim(1))
+                        : std::string("-")),
+                "num_warmup_chunks must be rank 2 [Nseq, HV] = " + std::to_string(Nseq) + "," +
+                    std::to_string(HV));
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
+
     const int64_t *cuData = params.cuSeqlensOptional->GetData();
     int64_t prev = -1;
     for (int64_t i = 0; i < cuNumel; ++i) {
@@ -287,6 +312,12 @@ static aclnnStatus ParamsDataContiguous(PreProcessFwdKernelMergedParams &params,
             "input tensor contiguous conversion failed");
         return ACLNN_ERR_INNER_NULLPTR;
     }
+    if (!(DataContiguous(params.numWarmupChunksOptional, executor) == ACLNN_SUCCESS)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "num_warmup_chunks",
+            "input tensor contiguous conversion failed");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
     return ACLNN_SUCCESS;
 }
 
@@ -324,13 +355,15 @@ aclnnStatus aclnnPreProcessFwdKernelMergedGetWorkspaceSize(
     const aclTensor *bgOptional,
     const aclTensor *vOptional,
     const aclIntArray *cuSeqlensOptional,
+    const aclTensor *numWarmupChunksOptional,
     int64_t chunkSize,
     const aclTensor *hmOut,
     uint64_t *workspaceSize,
     aclOpExecutor **executor)
 {
     PreProcessFwdKernelMergedParams params{k,          w,   u,   gOptional, gkOptional,
-                                           bgOptional, vOptional, cuSeqlensOptional, chunkSize, hmOut};
+                                           bgOptional, vOptional, cuSeqlensOptional,
+                                           numWarmupChunksOptional, chunkSize, hmOut};
     if (workspaceSize == nullptr) {
         OP_LOGE_WITH_INVALID_INPUT(OP_NAME, "workspaceSize");
         return ACLNN_ERR_PARAM_NULLPTR;
@@ -341,7 +374,8 @@ aclnnStatus aclnnPreProcessFwdKernelMergedGetWorkspaceSize(
     }
 
     L2_DFX_PHASE_1(aclnnPreProcessFwdKernelMerged,
-                   DFX_IN(k, w, u, gOptional, gkOptional, bgOptional, vOptional, cuSeqlensOptional, chunkSize),
+                   DFX_IN(k, w, u, gOptional, gkOptional, bgOptional, vOptional, cuSeqlensOptional,
+                          numWarmupChunksOptional, chunkSize),
                    DFX_OUT(hmOut));
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (uniqueExecutor.get() == nullptr) {
@@ -378,7 +412,8 @@ aclnnStatus aclnnPreProcessFwdKernelMergedGetWorkspaceSize(
     }
 
     auto result = l0op::PreProcessFwdKernelMerged(params.k, params.w, params.u, params.g, params.gk, params.bg,
-                                                 params.v, params.cuSeqlensOptional, params.chunkSize,
+                                                 params.v, params.cuSeqlensOptional,
+                                                 params.numWarmupChunksOptional, params.chunkSize,
                                                  params.hmOut, executorPtr);
     if (!(result[0] != nullptr)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(

@@ -81,6 +81,14 @@ public:
             .DataType(i64)
             .Format(nd)
             .UnknownShapeFormat(nd);
+        // num_warmup_chunks：per-(段, value head) 保留的 chunk 数，device INT64 [Nseq, HV]。
+        // 故意不带 ValueDepend：host 只校 shape / dtype，不读值（读值会引入 D2H 同步，
+        // 抵消该输入的意义）；越界值由 kernel clamp 到 [0, NT]。
+        this->Input("num_warmup_chunks")
+            .ParamType(OPTIONAL)
+            .DataType(i64)
+            .Format(nd)
+            .UnknownShapeFormat(nd);
 
         this->Output("hm")
             .ParamType(REQUIRED)

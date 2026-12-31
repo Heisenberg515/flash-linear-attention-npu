@@ -2433,7 +2433,7 @@ del _contract_op
 # [stable-abi adapter] npu_pre_process_fwd_kernel_merged
 def npu_pre_process_fwd_kernel_merged(k, w, u, g=None, *, gk=None, bg=None,
                                       v=None, cu_seqlens=None,
-                                      chunk_size=64):
+                                      num_warmup_chunks=None, chunk_size=64):
     """CP 前处理：把 token 窗口压成仿射链 (h | m)。
 
     与 aclnn 头文件逐参对齐（stream 固定在最后）：
@@ -2442,6 +2442,12 @@ def npu_pre_process_fwd_kernel_merged(k, w, u, g=None, *, gk=None, bg=None,
 
     bg 与 v 是 DPLR 专用参数，本版本不支持 DPLR：必须传 None，
     传非空直接抛 NotImplementedError（与 host 校验判据一致）。
+
+    num_warmup_chunks 是可选的 **device** 张量 [Nseq, HV] INT64：per-(段, value head)
+    保留的 chunk 数 K。K >= NT 全历史；0 < K < NT 只从第 NT-K 个 chunk 起零状态 rollout
+    且 m 写 0；K == 0 该 (段, head) 的 h/m 整行写 0；越界由 kernel clamp 到 [0, NT]。
+    传 None = 全历史（与该参数引入前逐位一致）。host 只校 shape / dtype、**不读值**
+    （读值会引入 D2H 同步，抵消该输入的意义）。仅 Ascend950（dav-3510）实现。
     """
 
     if cu_seqlens is None:
@@ -2468,6 +2474,7 @@ def npu_pre_process_fwd_kernel_merged(k, w, u, g=None, *, gk=None, bg=None,
     return _op("npu_pre_process_fwd_kernel_merged")(
         k, w, u, g, gk, bg, v,
         _host_ints(cu_seqlens),
+        num_warmup_chunks,
         64 if chunk_size is None else int(chunk_size),
         _current_stream_ptr(),
     )

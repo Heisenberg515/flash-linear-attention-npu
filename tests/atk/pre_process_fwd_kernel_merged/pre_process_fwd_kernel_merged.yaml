@@ -71,6 +71,18 @@ inputs:
         values: ['0,1024']
       invalid:
         values: []
+  # num_warmup_chunks：per-(段, value head) 保留的 chunk 数 K，行主序展平为 Nseq × HV 个整数；
+  # 空串 = 不给该输入（kernel 走全历史，与该输入引入前逐位一致）。
+  - name: num_warmup_chunks
+    type: attr
+    required: true
+    dtypes:
+      values: [string]
+    ranges:
+      valid:
+        values: ['']
+      invalid:
+        values: []
   - name: seed
     type: attr
     required: true

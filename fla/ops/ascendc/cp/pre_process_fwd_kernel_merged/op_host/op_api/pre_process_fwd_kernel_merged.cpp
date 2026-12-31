@@ -27,11 +27,13 @@ const std::array<const aclTensor *, 1> PreProcessFwdKernelMerged(
     const aclTensor *bg,
     const aclTensor *v,
     const aclIntArray *cuSeqlensOptional,
+    const aclTensor *numWarmupChunksOptional,
     int64_t chunkSize,
     const aclTensor *hmOut,
     aclOpExecutor *executor)
 {
-    L0_DFX(PreProcessFwdKernelMerged, k, w, u, g, gk, bg, v, cuSeqlensOptional, chunkSize, hmOut);
+    L0_DFX(PreProcessFwdKernelMerged, k, w, u, g, gk, bg, v, cuSeqlensOptional,
+           numWarmupChunksOptional, chunkSize, hmOut);
 
     // cu_seqlens 是 host int 数组：转成 INT64 tensor 后作为第 8 个输入传给 kernel
     const aclTensor *actualCuSeqlens = nullptr;
@@ -43,7 +45,8 @@ const std::array<const aclTensor *, 1> PreProcessFwdKernelMerged(
     }
 
     auto ret = ADD_TO_LAUNCHER_LIST_AICORE(PreProcessFwdKernelMerged,
-                                           OP_INPUT(k, w, u, g, gk, bg, v, actualCuSeqlens),
+                                           OP_INPUT(k, w, u, g, gk, bg, v, actualCuSeqlens,
+                                                    numWarmupChunksOptional),
                                            OP_OUTPUT(hmOut),
                                            OP_ATTR(chunkSize));
     if (ret != ACLNN_SUCCESS) {

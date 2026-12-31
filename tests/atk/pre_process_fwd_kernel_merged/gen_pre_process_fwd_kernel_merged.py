@@ -1,10 +1,10 @@
-"""pre_process_fwd_kernel_merged 的 ATK 用例生成器（把算子自带的 41 条用例表冻结成 ATK 用例）。
+"""pre_process_fwd_kernel_merged 的 ATK 用例生成器（把算子自带的用例表冻结成 ATK 用例）。
 
-用例来源：算子开发期冻结的 41 条用例（37 条精度 + 4 条性能），
+用例来源：算子开发期冻结的用例（48 条精度 + 4 条性能），
 以及 `docs/design.md` 3.2.1 的 TilingKey 清单。
 
-- `atk_pre_process_fwd_kernel_merged.json`      ：37 条精度用例 × **3 个固定种子** = 111 条
-  （逻辑分支/边界/变长/GVA/dtype/并行度/子区间）
+- `atk_pre_process_fwd_kernel_merged.json`      ：48 条精度用例 × **3 个固定种子** = 144 条
+  （逻辑分支/边界/变长/GVA/dtype/并行度/子区间/per-head 截断）
 - `atk_pre_process_fwd_kernel_merged_perf.json` ：4 条性能用例（用户模型 case）
 - `atk_pre_process_fwd_kernel_merged_mss.json`  ：每个**可达 TilingKey** 一条精简用例（确定性/内存检测）
 
@@ -102,11 +102,16 @@ def _eq_cu(total: int, seg: int) -> list[int]:
     return [i * seg for i in range(total // seg + 1)]
 
 
-def _p(name, gate, gate_dtype, hk, hv, t, cu, dtype="bf16", note="", group="精度"):
-    """一条精度用例的描述（`t` 是**张量** T 轴长度；`cu` 给窗口/段边界）。"""
+def _p(name, gate, gate_dtype, hk, hv, t, cu, dtype="bf16", note="", group="精度", warmup=None):
+    """一条精度用例的描述（`t` 是**张量** T 轴长度；`cu` 给窗口/段边界）。
+
+    `warmup` 是 num_warmup_chunks 的**行主序展平**列表（Nseq × HV 个整数，段主序、head 次序）；
+    None = 不给该输入（kernel 走全历史，与该输入引入前逐位一致）。
+    """
     return dict(
         name=name, group=group, gate=gate, gate_dtype=gate_dtype,
         HK=hk, HV=hv, T=int(t), cu=[int(x) for x in cu], dtype=dtype, note=note,
+        warmup=(None if warmup is None else [int(x) for x in warmup]),
     )
 
 
@@ -150,6 +155,36 @@ def accuracy_profiles() -> list[dict]:
     # -- 子区间窗口（bos > 0）
     out.append(_p("PPFM-36_subinterval_tail", "g", "fp32", 8, 8, 512, [40, 512], note="子区间 [40,512)"))
     out.append(_p("PPFM-37_subinterval_tail_gk", "gk", "fp32", 8, 8, 512, [444, 512], note="子区间 [444,512)"))
+    # -- per-head 截断（num_warmup_chunks）：PPFM-42..52 --
+    # 语义：K >= NT 全历史（与不给该输入逐位一致）；0 < K < NT 从第 NT-K 个 chunk 起零状态
+    # rollout 且 m 写 0；K == 0 该 (段, head) 的 h/m 整行写 0；越界由 kernel clamp 到 [0, NT]。
+    # warmup 按行主序展平（Nseq × HV，段主序、head 次序）。
+    out.append(_p("PPFM-42_warm_k_eq_nt", "g", "fp32", 8, 8, 512, [0, 512],
+                  warmup=[8] * 8, note="截断/K=NT（应与全历史逐位一致）"))
+    out.append(_p("PPFM-43_warm_k_zero", "g", "fp32", 8, 8, 512, [0, 512],
+                  warmup=[0] * 8, note="截断/K=0（h/m 整行写 0）"))
+    out.append(_p("PPFM-44_warm_mixed", "g", "fp32", 8, 8, 512, [0, 512],
+                  warmup=[8, 1, 0, 4, 8, 2, 0, 7], note="截断/混合 K"))
+    out.append(_p("PPFM-45_warm_clamp", "g", "fp32", 8, 8, 512, [0, 512],
+                  warmup=[-3, 100, 8, -1, 9, 0, 8, 8], note="截断/越界 clamp 到 [0,NT]"))
+    out.append(_p("PPFM-46_warm_gva", "g", "fp32", 4, 32, 1024, [0, 1024],
+                  warmup=[(16, 0, 3, 16)[i % 4] for i in range(32)], note="截断/GVA 1:8"))
+    out.append(_p("PPFM-47_warm_gk_kda", "gk", "fp32", 8, 8, 512, [0, 512],
+                  warmup=[8, 3, 0, 8, 5, 1, 0, 2], note="截断/KDA（USE_GK）"))
+    out.append(_p("PPFM-48_warm_multiseg", "g", "fp32", 8, 8, 1024, [0, 256, 512, 1024],
+                  warmup=[4, 4, 4, 4, 0, 0, 0, 0,
+                          4, 4, 4, 4, 1, 2, 3, 4,
+                          8, 5, 0, 8, 1, 8, 2, 8],
+                  note="截断/Nseq=3（NT=4/4/8）"))
+    out.append(_p("PPFM-49_warm_colsplit2", "g", "fp32", 8, 8, 512, [0, 512],
+                  warmup=[8, 1, 0, 4, 8, 2, 0, 7], note="截断/colSplit=2（hwItems=8 ≤ aic/2）"))
+    out.append(_p("PPFM-50_warm_hybrids", "g", "fp32", 5, 15, 1024, [0, 512, 1024],
+                  warmup=[8] * 15 + [3, 0, 8, 5, 8, 1, 8, 2, 8, 8, 8, 8, 8, 8, 8],
+                  note="截断/hybridS>1（hwItems=30 > aic=28）"))
+    out.append(_p("PPFM-51_warm_subinterval", "g", "fp32", 8, 8, 512, [40, 512],
+                  warmup=[8, 1, 0, 4, 8, 2, 0, 7], note="截断/子区间 [40,512)"))
+    out.append(_p("PPFM-52_warm_tail_chunk", "g", "fp32", 8, 8, 1023, [0, 1023],
+                  warmup=[1, 16, 0, 1, 2, 16, 1, 0], note="截断/尾块（K=1 只留最后一个不满 chunk）"))
     return out
 
 
@@ -175,6 +210,9 @@ def mss_profiles() -> list[dict]:
         _p("MSS-gate-gk-bf16", "gk", "bf16", 2, 2, 256, [0, 256], note="TilingKey USE_GK + gate bf16"),
         # 变长 + 多段（覆盖段枚举与 slot 复用）：同样最小规模
         _p("MSS-varlen-3seg", "gk", "fp32", 2, 2, 384, [0, 64, 192, 384], note="变长 3 段（段枚举/slot 复用）"),
+        # 截断路径（K=0 整链跳过 / 0<K<NT 截断 / K=NT 全历史）：走 mssanitizer 与确定性检查
+        _p("MSS-warmup-mixed", "gk", "fp32", 2, 4, 256, [0, 256],
+           warmup=[4, 0, 1, 4], note="截断路径（全历史 / K=0 跳过 / 截断）"),
     ]
 
 
@@ -195,6 +233,7 @@ def _spec(profile: dict, case_id: int, seed: int) -> dict:
         "gate": profile.get("gate", "g"),
         "gate_dtype": profile.get("gate_dtype", "fp32"),
         "cu_seqlens": [int(x) for x in profile["cu"]],
+        "num_warmup_chunks": profile.get("warmup"),
         "op": OP_NAME,
         "case_id": case_id,
         "seed": seed,
@@ -230,6 +269,10 @@ def _case_payload(case_id: int, profile: dict, standard: dict, seed: int) -> dic
         #   cu_seqlens 回落成 [0, T]，于是多段/子区间用例退化成单窗口，用例名与真实输入不符。
         # cu_seqlens 是 list，按 pre_process_bwd_kernel_merged 的约定用逗号分隔的 string 下发。
         _input("cu_seqlens", "string", ",".join(str(int(x)) for x in spec["cu_seqlens"])),
+        # num_warmup_chunks 同约定：行主序展平、空串 = 不给该输入（全历史）
+        _input("num_warmup_chunks", "string",
+               "" if spec["num_warmup_chunks"] is None
+               else ",".join(str(int(x)) for x in spec["num_warmup_chunks"])),
         _input("seed", "int", spec["seed"]),
         _input("dtype", "string", spec["dtype"]),
         _input("B", "int", spec["B"]),

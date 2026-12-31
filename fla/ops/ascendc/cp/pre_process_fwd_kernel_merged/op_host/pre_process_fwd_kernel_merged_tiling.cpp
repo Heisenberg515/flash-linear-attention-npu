@@ -36,6 +36,7 @@ constexpr size_t INPUT_GK_IDX = 4;
 constexpr size_t INPUT_BG_IDX = 5;
 constexpr size_t INPUT_V_IDX = 6;
 constexpr size_t INPUT_SEQLENS_IDX = 7;
+constexpr size_t INPUT_WARMUP_IDX = 8;
 constexpr size_t ATTR_CHUNK_SIZE_IDX = 0;
 
 constexpr int64_t PPFM_FIXED_K = 128;
@@ -61,6 +62,8 @@ void PrintTiling(gert::TilingContext *context, const PreProcessFwdKernelMergedTi
             tiling.B, tiling.Hk, tiling.Hv, tiling.hvPerHk, tiling.T, tiling.K, tiling.V, tiling.chunkSize);
     OP_LOGD(nodeName, "= nSeq:%ld gateMode:%ld gateDtype:%ld usedAicNum:%ld taskNum:%ld",
             tiling.nSeq, tiling.gateMode, tiling.gateDtype, tiling.usedAicNum, tiling.taskNum);
+    OP_LOGD(nodeName, "= colSplit:%ld hybridS:%ld hybridBase:%ld hasWarmup:%ld",
+            tiling.colSplit, tiling.hybridS, tiling.hybridBase, tiling.hasWarmup);
 }
 
 // Cube(Matmul) 自己的 tiling：v2 的四个矩阵乘只有两种形状

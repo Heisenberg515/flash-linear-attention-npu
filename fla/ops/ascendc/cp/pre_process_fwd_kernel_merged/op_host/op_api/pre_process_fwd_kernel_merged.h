@@ -13,6 +13,7 @@
 
 namespace l0op {
 // 参数顺序与 aclnn / ctypes ARGTYPES 逐参一致；hmOut 为 [Nseq,Hv,K,V+K] FP32。
+// numWarmupChunksOptional 为可选的 device 张量 [Nseq,Hv] INT64（nullptr = 全历史）。
 const std::array<const aclTensor *, 1> PreProcessFwdKernelMerged(
     const aclTensor *k,
     const aclTensor *w,
@@ -22,6 +23,7 @@ const std::array<const aclTensor *, 1> PreProcessFwdKernelMerged(
     const aclTensor *bg,
     const aclTensor *v,
     const aclIntArray *cuSeqlensOptional,
+    const aclTensor *numWarmupChunksOptional,
     int64_t chunkSize,
     const aclTensor *hmOut,
     aclOpExecutor *executor);

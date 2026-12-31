@@ -89,6 +89,8 @@ hm[i, hv]                     : [K, V+K] = [128, 256]
 - 窗口起点 `bos + (NT_i − K)·chunk_size` 天然 chunk 对齐；`K` 只允许整 chunk 粒度。
 - 越界 `K`（负值或 `> NT_i`）由 kernel clamp，不报错、不拦截。
 - `K = 0` 可让编排层用**单次连续调用**表达「段尾分区不需要摘要」，无需再拼接窗口。
+- **平台范围**：截断路径只在 **Ascend950（dav-3510 / arch35）** 实现；A2/A3（`ascend910b` /
+  `ascend910_93`）上传非空 `num_warmup_chunks` 会在 host tiling 阶段直接报错，不做静默降级。
 
 ## 3. aclnn 接口
 
@@ -172,5 +174,5 @@ gate 的存储 dtype 不进 TilingKey：aclnn 层把 BF16 gate 统一 Cast 成 F
 | 截断（per-head 混合） | 8 / 8 | 512 | `g` | `[0, 512]` | `[1, 8]`（如 `[2, 0, 8, 3, ...]`） | `[1, 8, 128, 256]`（截断 head 的 `m` 为 0） |
 | 段尾跳过 | 8 / 8 | 512 | `g` | `[0, 256, 512]` | `[2, 8]`（第 1 段全 0） | `[2, 8, 128, 256]`（第 1 段全 0） |
 
-验收用例（111 条精度 + 4 条性能 + 5 条确定性/内存）见
+验收用例（144 条精度 + 4 条性能 + 6 条确定性/内存）见
 [`tests/atk/pre_process_fwd_kernel_merged/`](../../../../../../tests/atk/pre_process_fwd_kernel_merged/)。

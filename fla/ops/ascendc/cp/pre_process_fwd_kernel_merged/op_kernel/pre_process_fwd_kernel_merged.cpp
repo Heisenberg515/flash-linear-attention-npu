@@ -81,7 +81,7 @@ static_assert(GDN::PPFM_CORE_WS_BYTES % 512 == 0,
 template <int GATE_MODE>
 __global__ __aicore__ void pre_process_fwd_kernel_merged(
     GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR bg, GM_ADDR v,
-    GM_ADDR cu_seqlens, GM_ADDR hm, GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR cu_seqlens, GM_ADDR num_warmup_chunks, GM_ADDR hm, GM_ADDR workspace, GM_ADDR tiling)
 {
     static_assert(GATE_MODE >= PPFM_TPL_GATE_G && GATE_MODE <= PPFM_TPL_GATE_BG,
                   "非法 GATE_MODE TilingKey");
@@ -101,6 +101,7 @@ __global__ __aicore__ void pre_process_fwd_kernel_merged(
     ctx.gk = gk;
     ctx.v = v;
     ctx.cu = cu_seqlens;
+    ctx.warmup = num_warmup_chunks;   // 可选输入；未给时为 nullptr（见 tiling->hasWarmup）
     ctx.hm = hm;
     ctx.ws = userWS;
     ctx.tiling = &tilingData;

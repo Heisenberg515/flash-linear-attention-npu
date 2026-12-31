@@ -18,6 +18,10 @@
 //   v? [1, HV, T, V]   BF16   —— DPLR 专用位；本版本不支持 DPLR，必须传 None
 //   （两者留在 schema 里只为保持参数顺序；aclnn 与 tiling 都会拒绝非空值）
 //   cu_seqlens?  host int64 数组（严格递增，0 <= cu[0] < cu[-1] <= T）
+//   num_warmup_chunks?  device 张量 [Nseq, HV] INT64 —— per-(段, value head) 保留的 chunk 数
+//                      K：K >= NT 全历史；0 < K < NT 截断且 m 写 0；K == 0 整行写 0；
+//                      越界由 kernel clamp。传 None = 全历史。host 只校 shape / dtype、
+//                      不读值（读值会引入 D2H 同步）。仅 Ascend950（dav-3510）实现。
 //   chunk_size   int（本算子固定 64）
 
 #include "stable/at_facade.h"
@@ -52,12 +56,13 @@ using fla_npu_stable::stable::tensor;
 constexpr const char* kSchema_pre_process_fwd_kernel_merged =
     "npu_pre_process_fwd_kernel_merged(Tensor k, Tensor w, Tensor u, "
     "Tensor? g, Tensor? gk, Tensor? bg, Tensor? v, Tensor? cu_seqlens, "
-    "int chunk_size, int stream) -> Tensor";
+    "Tensor? num_warmup_chunks, int chunk_size, int stream) -> Tensor";
 
 Tensor run_npu_pre_process_fwd_kernel_merged(
     Tensor k, Tensor w, Tensor u, std::optional<Tensor> g,
     std::optional<Tensor> gk, std::optional<Tensor> bg,
     std::optional<Tensor> v, std::optional<Tensor> cu_seqlens,
+    std::optional<Tensor> num_warmup_chunks,
     int64_t chunk_size, int64_t stream) {
   const TensorMeta k_meta = meta_of(k);
   const TensorMeta u_meta = meta_of(u);
@@ -82,7 +87,8 @@ Tensor run_npu_pre_process_fwd_kernel_merged(
   FLA_STABLE_EXEC("aclnnPreProcessFwdKernelMerged", k_meta, stream,
                   tensor(k_meta), tensor(meta_of(w)), tensor(u_meta),
                   optional_tensor(g), optional_tensor(gk), optional_tensor(bg),
-                  optional_tensor(v), int_array(cu), scalar(chunk_size),
+                  optional_tensor(v), int_array(cu),
+                  optional_tensor(num_warmup_chunks), scalar(chunk_size),
                   out_tensor(meta_of(hm)));
   return hm;
 }

@@ -1367,12 +1367,15 @@ GVA 只出现在 g-only 路径，DPLR 不支持、不进用例）。
 
 | 场景 | chunk 循环 | `m` | epilogue |
 | --- | --- | --- | --- |
-| 缺省 / `K >= NT` | `[0, NT)`（不变） | 逐 chunk 累加（不变） | 写 `h`、`m`（不变） |
-| `0 < K < NT` | `[start, NT)` | 仍逐 chunk 累加（结果被丢弃） | 写 `h`；**`m` 写 0** |
+| 缺省 / `K >= NT` | `[0, NT)`（不变） | 初值 `I`、逐 chunk 累加（不变） | 写 `h`、`m`（不变） |
+| `0 < K < NT` | `[start, NT)` | **初值改 0**（prologue 覆盖对角构造）⇒ `T1 = W_c@0 = 0`、`T2 = left^T@0 = 0`、`m = decay⊙0 − 0 ≡ 0` | 写 `h`、`m`（不变，值已为 0） |
 | `K == 0` | 不进入循环 | 不计算 | **`h` 与 `m` 均写 0** |
 
-- prologue 不变（`h = 0`、`m = I`）；截断只是不处理前 `start` 个 chunk，`h` 自然等价于
+- `h` 的 prologue 不变（`h = 0`）；截断只是不处理前 `start` 个 chunk，`h` 自然等价于
   「从窗口起点零状态 rollout」。
+- 截断 head 的 `m` **在 prologue 就取 0**（而不是"照常累加、epilogue 再置 0"）：mm3/mm4 仍然
+  照跑（本轮不跳过 m 相位），但操作数恒 0 ⇒ `m` 恒 0，**epilogue 与同步协议一行都不用改**。
+  与 CPU 标杆「截断 head 的 `m` 写 0」逐位一致。
 - 截断窗口起点 `bos + start * BT` 天然 chunk 对齐；`g` / `gk` 仍按 `tGlobal = bos + c * BT` 读取。
 - `K == 0` 时 AIV 在**任何 flag 置位/等待之前** early-exit，只做 `hm` 零写；AIC 整个任务跳过。
 
@@ -1391,9 +1394,12 @@ GVA 只出现在 g-only 路径，DPLR 不支持、不进用例）。
 - op_api：`cuSeqlensOptional` 之后插入 `numWarmupChunksOptional`，作为第 9 个 `OP_INPUT` 传入 kernel。
 - tiling：新增 `hasWarmup`（0/1）；只校验 shape == `[nSeq, Hv]` 与 dtype == INT64，**不读值**；
   不新增 TilingKey（`GATE_MODE` 仍是唯一位）。
+- **arch 门控**：截断路径只在 arch35（A5 / Ascend950，dav-3510）实现；A2/A3 上 tiling 对非空
+  `num_warmup_chunks` **直接报错**，避免"静默按全历史算"给出语义错的结果。
 - kernel 入口：新增 `GM_ADDR num_warmup_chunks` 形参（按 def 顺序跟在 `cu_seqlens` 之后），写入 `ctx`。
-- Python：`_stable.py` wrapper、stable C++ 适配器与 `_aclnn_ctypes.py` 同步新增 keyword-only
-  `num_warmup_chunks=None`。
+- Python：`_stable.py` wrapper（keyword-only `num_warmup_chunks=None`）与 stable C++ 适配器
+  `csrc/src/stable_pre_process_fwd_kernel_merged.cpp`（schema 新增 `Tensor? num_warmup_chunks`）
+  同步新增；`stable_ops.cpp` 的 `m.def` / `m.impl` 注册不变。
 
 ### 6.6 性能候选（不在本轮）
 

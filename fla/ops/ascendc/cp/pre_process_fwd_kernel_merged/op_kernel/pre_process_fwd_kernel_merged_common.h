@@ -777,10 +777,25 @@ struct PpFwdCtx {
     GM_ADDR gk = nullptr;
     GM_ADDR v = nullptr;
     GM_ADDR cu = nullptr;
+    GM_ADDR warmup = nullptr;   // 可选 num_warmup_chunks：device INT64 [Nseq, Hv]
     GM_ADDR hm = nullptr;
     GM_ADDR ws = nullptr;
     const PreProcessFwdKernelMergedTilingData *tiling = nullptr;
 };
+
+// per-(段, value head) 保留的 chunk 数 K clamp 到 [0, NT]（host 不读值，越界由这里兜底）。
+// AIC 与 AIV **必须共用这一份**：两边的 chunk 循环长度一旦不一致，跨核 flag 计数就会失衡
+// ⇒ 死锁。两侧都按 `n * Hv + hv` 读同一个元素、算同一个 nt，因此同源。
+__aicore__ inline int64_t ClampWarmupChunks(int64_t keep, int64_t nt)
+{
+    if (keep < 0) {
+        return 0;
+    }
+    if (keep > nt) {
+        return nt;
+    }
+    return keep;
+}
 
 // =====================================================================================
 // AIV：elementwise
