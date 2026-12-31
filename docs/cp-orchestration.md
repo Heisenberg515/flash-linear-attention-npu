@@ -444,3 +444,33 @@ M ← M_p @ M            for p = 0 .. P-1
 2. **wheel 依赖**：反向链需要 `chunk_gated_delta_rule_bwd` 与 `chunk_gdn_bwd_intra` 两个算子
    工程进包（`--ops=...` 需显式列出）。
 3. **未覆盖**：真实多卡通信；分解反向链（省一次 `dv_local` 重算）；训练 step 端到端。
+
+## 17. M5/M6 之后的全量回归（Ascend950 / a5 档 wheel）
+
+| 项 | 结果 |
+| --- | --- |
+| ATK `pre_process_fwd_kernel_merged` accuracy | 144/144，通过率 100%，精度达标 Pass |
+| ATK `pre_process_fwd_kernel_merged` determinism | 6/6，确定性 Pass |
+| ATK `pre_process_fwd_kernel_merged` performance | 4 例，无失败 |
+| ATK `pre_process_bwd_kernel_merged` accuracy | **正向 12/12 Pass**；13 个反向拦截用例在 ATK **CPU 侧**报 `run opp task failed!`（见下） |
+| ATK `pre_process_bwd_kernel_merged` determinism | 5/5，确定性 Pass |
+| ATK `pre_process_bwd_kernel_merged` performance | 4 例，无失败 |
+| ATK `merge_fwd_bwd_kernel` accuracy | 1/1 Pass（该算子没有确定性 / 性能用例文件） |
+| `stable_coverage.py` | 全绿 |
+| `examples/cp_intra_verify.py` | 8 组全通过，rel ≤ 1.08e-03 |
+| `examples/cp_decay_verify.py` | T=8192 快衰减静态 K=2 −8.0%、K=8 −10.4%，与 §14.1 一致 |
+| `examples/cp_dual_verify.py` | 16 组全通过；预处理比值 1.08×–2.01× |
+| `examples/cp_bwd_verify.py` | 12 组全通过 |
+
+**关于 `pre_process_bwd_kernel_merged` 的 13 个反向拦截用例**：这 13 条都是「期望算子拦截」的负例
+（`g` 与 `gk` 同时非空、`K` 越界、`Hv % Hk != 0`、`B > 1` 等），失败发生在 **ATK 的 CPU 标杆节点**
+（`127.0.0.1_9090_cpu_run task failed`），不是 DUT 精度不通过；`错误信息匹配用例个数 = 0`。
+实测 DUT 侧拦截本身是生效的（`g` 与 `gk` 同时非空时
+`aclnnPreProcessBwdKernelMergedGetWorkspaceSize` 返回 `561103`），而用例 json 里写的
+`expected_error_msg` 是 `ACLNN_ERR_PARAM_INVALID (161002)`——错误码口径不一致，属于 ATK 期望错误
+匹配链路的既有问题。**本轮没有改动该算子及其 ATK 用例**（M5/M6 两个提交只动了
+`docs/`、`torch_custom/fla_npu/fla_npu/ops/cp/` 与 `examples/`），因此这不是本次引入的回归；
+修它需要单独对齐 ATK 的期望错误口径，列为后续项。
+
+**mssanitizer 未在本轮重跑**：内存检测需要用 `--sanitizer` 重新编包，本轮为纳入反向算子重编的是
+普通包；D2 阶段的 6/6 mssanitizer 结论仍然有效（算子源码未变）。
